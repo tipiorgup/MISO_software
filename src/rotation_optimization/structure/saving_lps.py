@@ -9,6 +9,7 @@ from .bonds_creation import (
 )
 from ..geometry.geometry_utils import calculate_alignment_rotation
 from .building_chain import add_hydrogens_with_openbabel
+from . import pdb_export
 
 # ============================================================================
 # HELPER FUNCTIONS
@@ -1169,7 +1170,9 @@ def export_complete_structure_with_petn_and_lipids(
     phosphate_bonds_with_names=None,
     unbonded_monomers=None,
     petn_linkages=None,
-    lipid_linkages=None
+    lipid_linkages=None,
+    resname_overrides=None,
+    write_pdb=True
 ):
     """
     Export complete LPS structure with:
@@ -1177,6 +1180,13 @@ def export_complete_structure_with_petn_and_lipids(
     - Phosphate bonds
     - PEtN (phosphoethanolamine) groups
     - Lipid tails (amide or ester linkages)
+
+    resname_overrides : dict or None
+        Sugar type -> 3-char PDB residue name (YAML `pdb_residue_names`).
+    write_pdb : bool
+        Also write <filename>.pdb with one residue per unit, plus a
+        <filename>_residues.json map. This is the input format the
+        residue-based Martini mapping needs.
     """
     # Validate dependencies
     if (glycosidic_bonds is None) != (linkage_definitions is None):
@@ -1199,6 +1209,11 @@ def export_complete_structure_with_petn_and_lipids(
 
     # Step 2: Combine molecules
     combined_rw = combine_molecules(processed_mols)
+
+    # Name the sugar residues NOW: the condensation below removes the leaving
+    # hydroxyls, which invalidates carbon_map's local indices. MonomerInfo rides
+    # on the atom object, so it survives those removals.
+    pdb_export.assign_sugar_residues(combined_rw, processed_mols, resname_overrides)
 
     # Step 3: Add glycosidic bonds
     add_glycosidic_bonds(combined_rw, glycosidic_bonds, linkage_definitions, processed_mols)
@@ -1256,6 +1271,13 @@ def export_complete_structure_with_petn_and_lipids(
     
     restore_ring_positions_from_snapshot(final_mol, ring_snapshot)
 
+    # Name everything created after assign_sugar_residues(): the bridging
+    # oxygens from the condensation, plus phosphate, PEtN and lipid tails.
+    print("\nAssigning residue info...")
+    residue_index = pdb_export.finalize_residue_info(final_mol)
+    if write_pdb and filename is not None:
+        pdb_export.write_residue_pdb(final_mol, filename, residue_index)
+
     if filename is not None:
         # Built-structure artifacts disabled: only the final *_optimized.sdf is kept.
         # # Write SDF using manual approach to preserve ALL bonds
@@ -1301,12 +1323,20 @@ def export_complete_glycopeptide(
     phosphate_bonds_with_names=None,
     unbonded_monomers=None,
     petn_linkages=None,
-    lipid_linkages=None
+    lipid_linkages=None,
+    resname_overrides=None,
+    write_pdb=True
 ):
     """
     Export complete glycopeptide structure with sugars and peptide.
+
+    resname_overrides : dict or None
+        Sugar type -> 3-char PDB residue name (YAML `pdb_residue_names`).
+    write_pdb : bool
+        Also write <filename>.pdb with one residue per unit, plus a
+        <filename>_residues.json map.
     """
-    
+
     # Step 1: Collect all molecules (sugars only for now)
     processed_mols = collect_molecules(chain_dict, unbonded_monomers, mol_name_to_conformer, conformers)
 
@@ -1318,6 +1348,11 @@ def export_complete_glycopeptide(
 
     # Step 2: Combine sugar molecules
     combined_rw = combine_molecules(processed_mols)
+
+    # Name the sugar residues NOW: the condensation below removes the leaving
+    # hydroxyls, which invalidates carbon_map's local indices. MonomerInfo rides
+    # on the atom object, so it survives those removals.
+    pdb_export.assign_sugar_residues(combined_rw, processed_mols, resname_overrides)
 
     # Step 3: Add glycosidic bonds (sugar-sugar)
     add_glycosidic_bonds(combined_rw, glycosidic_bonds, linkage_definitions, processed_mols)
@@ -1387,7 +1422,14 @@ def export_complete_glycopeptide(
     restore_ring_positions_from_snapshot(final_mol, ring_snapshot)
     # Absolute guarantee: linker rings always flat on surface (Z=0)
     enforce_linker_flat(final_mol)
-    
+
+    # Name everything created after assign_sugar_residues(): bridging oxygens
+    # from the condensation, plus the peptide, PEtN and lipid tails.
+    print("\nAssigning residue info...")
+    residue_index = pdb_export.finalize_residue_info(final_mol)
+    if write_pdb and filename is not None:
+        pdb_export.write_residue_pdb(final_mol, filename, residue_index)
+
     # DEBUG IMMEDIATELY AFTER RESTORATION
     print("\n" + "="*70)
     print("DEBUG: POSITIONS IMMEDIATELY AFTER RESTORATION")

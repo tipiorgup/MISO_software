@@ -286,7 +286,8 @@ def main():
                                     [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                     phosphate_bonds_with_names, petn_linkages, all_lipids,
                                     unbonded_monomers, conformers, peptide_data, peptide_linkages,
-                                    name, conformers_selection
+                                    name, conformers_selection,
+                                    resname_overrides=config.get('pdb_residue_names')
                                 )
                             else:
                                 final_no_h = lpf.export_structure(
@@ -294,7 +295,8 @@ def main():
                                     [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                     phosphate_bonds_with_names, petn_linkages, all_lipids,
                                     unbonded_monomers, conformers, peptide_data, peptide_linkages,
-                                    name, conformers_selection
+                                    name, conformers_selection,
+                                    resname_overrides=config.get('pdb_residue_names')
                                 )
                                 enforced_atoms = []
                         else:

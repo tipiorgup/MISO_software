@@ -238,11 +238,6 @@ def main():
                             chain_dict, bonds_glyco, sorted_linkages = lpf.build_glycan_chain(
                                 molecule_data_dict, config, args.iterations
                             )
-                        with timer.section(f"{tag}   Rigid-body relaxation (bonded-only)", level=3):
-                            chain_dict = lpf.rigid_relax_chain(
-                                chain_dict, config,
-                                output_name=f"{name}_{conformers_selection}"
-                            )
                         with timer.section(f"{tag}   Phosphate linkages", level=3):
                             phosphate_bonds_with_names, unbonded_monomers = lpf.add_phosphate_linkages(
                                 config, molecule_data_dict, chain_dict
@@ -286,8 +281,7 @@ def main():
                                     [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                     phosphate_bonds_with_names, petn_linkages, all_lipids,
                                     unbonded_monomers, conformers, peptide_data, peptide_linkages,
-                                    name, conformers_selection,
-                                    resname_overrides=config.get('pdb_residue_names')
+                                    name, conformers_selection
                                 )
                             else:
                                 final_no_h = lpf.export_structure(
@@ -295,8 +289,7 @@ def main():
                                     [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                     phosphate_bonds_with_names, petn_linkages, all_lipids,
                                     unbonded_monomers, conformers, peptide_data, peptide_linkages,
-                                    name, conformers_selection,
-                                    resname_overrides=config.get('pdb_residue_names')
+                                    name, conformers_selection
                                 )
                                 enforced_atoms = []
                         else:

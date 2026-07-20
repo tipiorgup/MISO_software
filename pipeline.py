@@ -17,13 +17,10 @@ from src.rotation_optimization.structure import petn_building
 from src.rotation_optimization.structure import lipid_building
 from src.rotation_optimization.structure import saving_lps
 from src.rotation_optimization.structure import peptide_building
-from src.rotation_optimization.structure import pdb_export
 from src.rotation_optimization.md import force_field_optimization
 from src.rotation_optimization.md import ring_functions
 from src.rotation_optimization.md import utils
 from src.rotation_optimization.md.config import OptimizationConfig
-from src.rotation_optimization.rigid_relax import rigid_relax
-from src.rotation_optimization.rigid_relax.config import RigidRelaxConfig
 from src import constants
 
 
@@ -339,33 +336,8 @@ def build_glycan_chain(molecule_data_dict, config, iterations):
     
     print(f"\n✓ Built chain with {len(chain_dict)} molecules")
     print(f"✓ Created {len(bonds_glyco)} glycosidic bonds")
-
+    
     return chain_dict, bonds_glyco, sorted_linkages
-
-def rigid_relax_chain(chain_dict, config, output_name=None):
-    """
-    Bonded-only, rotation-only "correct covalency" pass over the sugar beads.
-
-    Each monomer is treated as a rigid bead (COM pinned at its STM position,
-    orientation free).  Beads are rotated so the glycosidic dihedral φ matches
-    an α/β reference read from the input ``glycosidic_bonds`` and the linkage
-    C···C separations become geometrically feasible — no van der Waals /
-    electrostatic / gravity / slab terms, and the rigid rings cannot deform.
-    Runs before phosphate/PEtN/lipid attachment so those are built onto the
-    already-corrected sugar orientations.  Mutates and returns chain_dict.
-
-    When *output_name* is given, SDF snapshots of the structure before and after
-    the pass are written to ``<output_name>_rigid_relax_before/after.sdf``.
-    """
-    rr_cfg = RigidRelaxConfig()
-    if not rr_cfg.enable:
-        return chain_dict
-    glyco = config.get('glycosidic_bonds', []) if config else []
-    if not glyco:
-        return chain_dict
-    chain_dict, _report = rigid_relax.relax_chain(
-        chain_dict, glyco, rr_cfg, output_name=output_name)
-    return chain_dict
 
 def build_glycan_chain_TOP_N(molecule_data_dict, config, iterations, n_polymers=5, n_quest_variants=6):
     """
@@ -1093,20 +1065,14 @@ def create_peptide_linkages(config, peptide_data, chain_dict):
 # STRUCTURE EXPORT
 # ============================================================================
 
-def export_structure(chain_dict, mol_name_to_conformer, bonds_glyco,
+def export_structure(chain_dict, mol_name_to_conformer, bonds_glyco, 
                      linkage_definitions, phosphate_bonds_with_names,
                      petn_linkages, all_lipids, unbonded_monomers,
                      conformers, peptide_data, peptide_linkages,
-                     name, conformers_selection, resname_overrides=None):
+                     name, conformers_selection):
     """
     Export structure - dispatches to glycopeptide or glycolipid exporter.
-
-    Writes a residue-named PDB alongside the structure: one residue per sugar
-    unit, which is what a residue-based Martini mapping consumes.
-
-    resname_overrides : dict or None
-        Sugar type -> 3-char PDB residue name, from YAML `pdb_residue_names`.
-
+    
     Returns:
         RDKit molecule (without hydrogens)
     """
@@ -1125,8 +1091,7 @@ def export_structure(chain_dict, mol_name_to_conformer, bonds_glyco,
             peptide_linkages=peptide_linkages,
             filename=f"{name}_glycopeptide",
             glycosidic_bonds=bonds_glyco,
-            linkage_definitions=linkage_definitions,
-            resname_overrides=resname_overrides
+            linkage_definitions=linkage_definitions
         )
 
         print(f"\n✓ Exported glycopeptide: {name}_glycopeptide.sdf")
@@ -1146,8 +1111,7 @@ def export_structure(chain_dict, mol_name_to_conformer, bonds_glyco,
             lipid_linkages=all_lipids,
             unbonded_monomers=unbonded_monomers,
             conformers=conformers,
-            filename=f"{name}_{conformers_selection}",
-            resname_overrides=resname_overrides
+            filename=f"{name}_{conformers_selection}"
         )
         
         print(f"\n✓ Exported glycolipid: {name}_{conformers_selection}.sdf")
@@ -1284,10 +1248,6 @@ def prepare_structure_for_optimization(final_no_h, name, conformers_selection):
         building_chain.add_hydrogens_with_openbabel(final_no_h)
     )
     print(f"  ✓ Structure now has {final_with_h.GetNumAtoms()} atoms")
-
-    # Open Babel round-trips through a file format and drops residue info; put it
-    # back so the optimized structure can still be written as a residue-named PDB.
-    pdb_export.propagate_residue_info_to_h(final_no_h, final_with_h)
     
     # Detect rings (on molecule WITHOUT H for correct indices)
     print("\nDetecting pyranose rings...")
@@ -1453,12 +1413,5 @@ def save_optimization_results(final_with_h, optimized_mol, success,
         filename = f'{name}_{conformers_selection}_partial'
         utils.save_molecule(optimized_mol, filename, file_format='sdf')
         print(f"\n⚠ Saved: {filename}.sdf")
-
-    # Same structure as PDB, with one residue per unit. Residue info rode along
-    # on the atoms from export_structure, so it survives optimization.
-    try:
-        pdb_export.write_residue_pdb(optimized_mol, filename)
-    except Exception as exc:
-        print(f"  ! PDB write failed ({exc}); SDF is unaffected")
-
+    
     return success

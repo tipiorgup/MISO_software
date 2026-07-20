@@ -147,34 +147,94 @@ def _ang_diff_deg(a, b):
 # SDF snapshot (pure Python — keeps this module RDKit-free)
 # ============================================================================
 
-def _write_sdf_snapshot(chain_dict, path, title="rigid_relax"):
+def _write_sdf_snapshot(chain_dict, path, title="rigid_relax",
+                        mol_bonds=None, linkages=None, free_pos=None):
     """
-    Write all bead atoms in *chain_dict* to a minimal V2000 SDF file.
+    Write the bead atoms in *chain_dict* to a V2000 SDF file, with bonds.
 
-    Atoms only (no bond block), which is a valid, viewable molfile.  Used to
-    capture the structure before and after the rigid-body relaxation so the
-    rotation correction can be inspected.  Returns the number of atoms written.
+    chain_dict carries coordinates and element symbols but no connectivity --
+    the bonds live in the RDKit conformer templates, which this module
+    deliberately does not import.  So the caller passes them in:
+
+    mol_bonds : dict | None
+        mol_name -> [(local_i, local_j, order), ...] from the monomer's
+        template.  Without it the file has no bond block and viewers show a
+        bare point cloud.
+    linkages, free_pos : optional
+        When both are given, each glycosidic bridging oxygen is written as a
+        real atom bonded to its donor and acceptor carbons -- which is the
+        whole point of the snapshot, since it shows directly whether the
+        relaxation closed the linkage.
+
+    Returns (n_atoms, n_bonds).
     """
-    atoms = []  # (element, x, y, z)
+    atoms = []      # (element, x, y, z)
+    bonds = []      # (global_i, global_j, order)  -- 0-based here
+    offsets = {}
+
     for name in sorted(chain_dict.keys()):
         md = chain_dict[name]
         coords = md.get('absolute_coordinates')
         types = md.get('atom_types')
         if coords is None or types is None:
             continue
+        offsets[name] = len(atoms)
         for sym, xyz in zip(types, coords):
             atoms.append((str(sym), float(xyz[0]), float(xyz[1]), float(xyz[2])))
 
+        for i, j, order in (mol_bonds or {}).get(name, []):
+            # Guard against a template whose atom count drifted from the
+            # coordinate array: a stale index would corrupt the bond block.
+            if i < len(coords) and j < len(coords):
+                bonds.append((offsets[name] + i, offsets[name] + j, order))
+
+    # Bridging oxygens: real atoms, bonded to the linkage carbons.
+    if linkages and free_pos:
+        for link in linkages:
+            o_xyz = free_pos.get(link['name'])
+            donor, acceptor = link['donor'], link['acceptor']
+            if o_xyz is None or donor not in offsets or acceptor not in offsets:
+                continue
+            o_idx = len(atoms)
+            atoms.append(('O', float(o_xyz[0]), float(o_xyz[1]), float(o_xyz[2])))
+            bonds.append((offsets[donor] + link['cd_idx'], o_idx, 1))
+            bonds.append((o_idx, offsets[acceptor] + link['ca_idx'], 1))
+
+    # V2000 counts and bond blocks use fixed 3-character fields.
+    if len(atoms) > 999 or len(bonds) > 999:
+        print(f"[rigid_relax] {len(atoms)} atoms / {len(bonds)} bonds exceeds the "
+              f"V2000 999 limit; snapshot '{path}' will be malformed")
+
     lines = [title, "  rigid_relax", ""]
-    lines.append(f"{len(atoms):3d}{0:3d}  0  0  0  0  0  0  0  0999 V2000")
+    lines.append(f"{len(atoms):3d}{len(bonds):3d}  0  0  0  0  0  0  0  0999 V2000")
     for sym, x, y, z in atoms:
         lines.append(f"{x:10.4f}{y:10.4f}{z:10.4f} {sym:<3} 0  0  0  0  0  0  0  0  0  0  0  0")
+    for i, j, order in bonds:
+        lines.append(f"{i + 1:3d}{j + 1:3d}{int(order):3d}  0  0  0  0")
     lines.append("M  END")
     lines.append("$$$$")
 
     with open(path, "w") as fh:
         fh.write("\n".join(lines) + "\n")
-    return len(atoms)
+    return len(atoms), len(bonds)
+
+
+def _seed_free_oxygens(linkages, coords_by_name, cfg):
+    """Deterministic bridging-oxygen position for each linkage, from the current
+    bead coordinates.  Used both to seed the relaxation and to draw the linkage
+    in the 'before' snapshot."""
+    free = {}
+    for link in linkages:
+        donor, acceptor = link['donor'], link['acceptor']
+        if donor not in coords_by_name or acceptor not in coords_by_name:
+            continue
+        cd = coords_by_name[donor][link['cd_idx']]
+        ca = coords_by_name[acceptor][link['ca_idx']]
+        ring = coords_by_name[donor][link['donor_ring_idx']]
+        free[link['name']] = _place_bridging_oxygen(
+            cd, ca, _ring_normal(ring), ring.mean(axis=0),
+            link['anomeric'], cfg.co_bond, cfg.coc_angle)
+    return free
 
 
 # ============================================================================
@@ -326,7 +386,7 @@ def total_energy(linkages, state, free_pos, cfg):
 # ============================================================================
 
 def relax_chain(chain_dict, glycosidic_bonds, config=None, phosphate_bonds=None,
-                output_name=None):
+                output_name=None, mol_bonds=None):
     """
     Bonded-only spring relaxation of a glycan chain: rigid sugar beads (COM
     pinned, rotation only) connected by FREE bridging oxygens, corrected by
@@ -349,6 +409,11 @@ def relax_chain(chain_dict, glycosidic_bonds, config=None, phosphate_bonds=None,
         When given, write SDF snapshots of the structure before and after the
         relaxation to ``<output_name>_rigid_relax_before.sdf`` and
         ``<output_name>_rigid_relax_after.sdf``.
+    mol_bonds : dict | None
+        mol_name -> [(local_i, local_j, order), ...], the monomer's own bonds
+        from its RDKit template.  chain_dict has no connectivity of its own, so
+        without this the snapshots are point clouds with no bonds.  The bridging
+        oxygens are drawn regardless, so the linkages are always visible.
 
     Returns
     -------
@@ -388,13 +453,25 @@ def relax_chain(chain_dict, glycosidic_bonds, config=None, phosphate_bonds=None,
             print("\n[rigid_relax] no resolvable glycosidic linkages — nothing to do")
         return chain_dict, report
 
-    # "Before" snapshot (only on the running path).
+    # "Before" snapshot (only on the running path). The bridging oxygens do not
+    # exist yet, so seed them from the current coordinates to draw the linkages.
     if output_name is not None:
         before_path = f"{output_name}_rigid_relax_before.sdf"
-        n = _write_sdf_snapshot(chain_dict, before_path, title=f"{output_name} before")
+        initial_coords = {
+            name: np.array(chain_dict[name]['absolute_coordinates'], dtype=float)
+            for name in chain_dict if 'absolute_coordinates' in chain_dict[name]
+        }
+        n, nb = _write_sdf_snapshot(
+            chain_dict, before_path, title=f"{output_name} before",
+            mol_bonds=mol_bonds, linkages=linkages,
+            free_pos=_seed_free_oxygens(linkages, initial_coords, cfg))
         report['snapshots']['before'] = before_path
         if cfg.verbose:
-            print(f"\n[rigid_relax] saved before snapshot: {before_path} ({n} atoms)")
+            print(f"\n[rigid_relax] saved before snapshot: {before_path} "
+                  f"({n} atoms, {nb} bonds)")
+            if not mol_bonds:
+                print("[rigid_relax]   ! no mol_bonds passed — only the glycosidic "
+                      "bonds are drawn; pass mol_bonds for full connectivity")
 
     # Bead working state: current coordinates, pinned COMs, cumulative rotation.
     state, com, rtot, moving = {}, {}, {}, set()
@@ -412,15 +489,7 @@ def relax_chain(chain_dict, glycosidic_bonds, config=None, phosphate_bonds=None,
 
     # Free bridging-oxygen particles, one per linkage, seeded at the ideal
     # deterministic position (a good starting guess for the springs to refine).
-    free_pos = {}
-    for link in linkages:
-        cd = state[link['donor']][link['cd_idx']]
-        ca = state[link['acceptor']][link['ca_idx']]
-        ring = state[link['donor']][link['donor_ring_idx']]
-        normal = _ring_normal(ring)
-        centroid = ring.mean(axis=0)
-        free_pos[link['name']] = _place_bridging_oxygen(
-            cd, ca, normal, centroid, link['anomeric'], cfg.co_bond, cfg.coc_angle)
+    free_pos = _seed_free_oxygens(linkages, state, cfg)
 
     if cfg.verbose:
         print("\n" + "=" * 60)
@@ -545,13 +614,17 @@ def relax_chain(chain_dict, glycosidic_bonds, config=None, phosphate_bonds=None,
         md['relative_coordinates'] = updated['relative_coordinates']
         md['quaternion'] = updated['quaternion']
 
-    # "After" snapshot (corrected orientations written back above).
+    # "After" snapshot (corrected orientations written back above). free_pos holds
+    # the relaxed bridging oxygens, so the linkages show their final geometry.
     if output_name is not None:
         after_path = f"{output_name}_rigid_relax_after.sdf"
-        n = _write_sdf_snapshot(chain_dict, after_path, title=f"{output_name} after")
+        n, nb = _write_sdf_snapshot(
+            chain_dict, after_path, title=f"{output_name} after",
+            mol_bonds=mol_bonds, linkages=linkages, free_pos=free_pos)
         report['snapshots']['after'] = after_path
         if cfg.verbose:
-            print(f"[rigid_relax] saved after snapshot:  {after_path} ({n} atoms)")
+            print(f"[rigid_relax] saved after snapshot:  {after_path} "
+                  f"({n} atoms, {nb} bonds)")
 
     # Record "after" + flag linkages whose C-O bonds stay stretched (the beads'
     # COMs are too far apart to close the bond by rotation alone).

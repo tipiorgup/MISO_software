@@ -276,7 +276,7 @@ def main():
                     with timer.section(f"{tag}   Structure export (SDF)", level=3):
                         if sugars:
                             if peptide_data is not None:
-                                final_no_h, enforced_atoms = lpf.export_structure(
+                                final_no_h, enforced_atoms, residue_index = lpf.export_structure(
                                     chain_dict, mol_name_to_conformer, bonds_glyco,
                                     [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                     phosphate_bonds_with_names, petn_linkages, all_lipids,
@@ -284,7 +284,7 @@ def main():
                                     name, conformers_selection
                                 )
                             else:
-                                final_no_h = lpf.export_structure(
+                                final_no_h, residue_index = lpf.export_structure(
                                     chain_dict, mol_name_to_conformer, bonds_glyco,
                                     [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                     phosphate_bonds_with_names, petn_linkages, all_lipids,
@@ -297,6 +297,7 @@ def main():
                             from rdkit import Chem
                             final_no_h = peptide_data['rdkit_mol']
                             enforced_atoms = []
+                            residue_index = None
                             Chem.MolToPDBFile(final_no_h, f"{name}_cyclic_peptide.pdb")
                             print(f"  Saved: {name}_cyclic_peptide.pdb")
 
@@ -366,7 +367,7 @@ def main():
                     with timer.section(f"{tag}   Save results", level=3):
                         lpf.save_optimization_results(
                             final_with_h, optimized_mol, success,
-                            name, conformers_selection
+                            name, conformers_selection, residue_index
                         )
 
             # Store results

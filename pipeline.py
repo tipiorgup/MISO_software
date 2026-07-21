@@ -1096,6 +1096,9 @@ def export_structure(chain_dict, mol_name_to_conformer, bonds_glyco,
 
         print(f"\n✓ Exported glycopeptide: {name}_glycopeptide.sdf")
         print(f"Captured {enforced_atoms} enforced trans bonds before optimization")
+        # CG the assembled (pre-optimization) structure, so the CG model reflects
+        # the geometry BEFORE the MD and can be compared against the optimized SDF.
+        export_cg_models(final_no_h, residue_index, f"{name}_{conformers_selection}")
         return final_no_h, enforced_atoms, residue_index
     
     else:
@@ -1116,6 +1119,8 @@ def export_structure(chain_dict, mol_name_to_conformer, bonds_glyco,
 
         print(f"\n✓ Exported glycolipid: {name}_{conformers_selection}.sdf")
         print(f"  Atoms (no H): {final_no_h.GetNumAtoms()}")
+        # CG the assembled (pre-optimization) structure (see glycopeptide branch).
+        export_cg_models(final_no_h, residue_index, f"{name}_{conformers_selection}")
         return final_no_h, residue_index
 
 # ============================================================================
@@ -1414,26 +1419,27 @@ def save_optimization_results(final_with_h, optimized_mol, success,
         utils.save_molecule(optimized_mol, filename, file_format='sdf')
         print(f"\n⚠ Saved: {filename}.sdf")
 
-    export_cg_models(optimized_mol, residue_index, filename)
+    # Note: the coarse-grained models are written at export time from the
+    # PRE-optimization structure (see export_structure), not here.
 
     return success
 
 
-def export_cg_models(optimized_mol, residue_index, stem):
-    """Write the coarse-grained (Martini) debug models for the optimized mol.
+def export_cg_models(mol, residue_index, stem):
+    """Write the coarse-grained (Martini) debug models for ``mol``.
 
-    Reuses the SDF stem (``<name>_<strategy>_optimized``) so the CG files sit
-    next to the ``.sdf``.  Heavy-atom indices are stable through H addition and
-    optimization (fixed atoms are addressed by index), so the residue map built
-    at export time still applies to the optimized coordinates.  Any failure here
-    is non-fatal — the SDF is the primary artifact.
+    Called from export_structure on the assembled, PRE-optimization structure,
+    so the CG model reflects the geometry before the MD and can be diffed
+    against the optimized SDF.  Files use the ``<name>_<strategy>`` stem (no
+    ``_optimized`` suffix) so they are clearly the assembled model.  Any failure
+    here is non-fatal — the SDF is the primary artifact.
     """
     if not residue_index:
         print("  (no residue map — skipping coarse-grained export)")
         return
     try:
         from src.rotation_optimization.structure import cg_export
-        cg_export.export_cg_models(optimized_mol, residue_index, stem)
+        cg_export.export_cg_models(mol, residue_index, stem)
     except Exception as exc:
         import traceback
         print(f"  ! coarse-grained export failed (SDF still saved): {exc}")

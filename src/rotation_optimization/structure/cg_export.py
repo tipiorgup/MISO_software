@@ -32,6 +32,25 @@ from rdkit import Chem
 
 from src.monomer_building.martini_beads import map_smiles_to_beads
 from src.martini_mapper.utils import clean_smiles, safe_mol_from_smiles
+from src.rotation_optimization.structure import cg_published_map
+
+# LPS grown-on groups martini_mapper has no bead rule for (phosphate/PEtN) or
+# that map more cleanly as standard Martini 3 (lipid tail).  Dispatched by
+# pdb_export unit resname to the dedicated structural handlers.
+_STRUCTURAL_HANDLERS = {
+    "PO4": cg_published_map.map_phosphate_residue,
+    "PEN": cg_published_map.map_petn_residue,
+    "LIP": cg_published_map.map_lipid_residue,
+}
+
+
+def _bead_mass(bead_type: str) -> float:
+    """Martini 3 mass by size prefix: T=36, S=54, regular=72."""
+    if bead_type.startswith("T"):
+        return 36.0
+    if bead_type.startswith("S"):
+        return 54.0
+    return 72.0
 
 # Constant harmonic force constant for the debug topology (kJ/mol/nm^2).
 # The plan calls for a placeholder k; b0 is measured per bond from the structure.
@@ -108,6 +127,19 @@ def _map_residue_beads(
     heavy_globals = _heavy_globals(mol, meta['atom_indices'])
     if not heavy_globals:
         return None
+
+    # Structural handlers for LPS groups martini_mapper can't map (PO4/PEN/LIP).
+    handler = _STRUCTURAL_HANDLERS.get(meta['resname'].strip().upper())
+    if handler is not None:
+        struct_beads = handler(mol, mol.GetConformer(), heavy_globals)
+        if struct_beads is None:
+            print(f"  ! CG: structural handler failed on '{unit_key}'; skipping unit")
+            return None
+        return [{
+            'bead_type': b['bead_type'],
+            'mass': _bead_mass(b['bead_type']),
+            'atom_globals': b['atom_globals'],
+        } for b in struct_beads]
 
     submol, sub_to_global = _build_residue_submol(mol, heavy_globals)
     if submol is None:

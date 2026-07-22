@@ -198,6 +198,7 @@ def build_cg_model(mol: Chem.Mol, residue_index: Dict[str, dict]) -> dict:
                 'mass': ub['mass'],
                 'resname': meta['resname'],
                 'resnum': meta['resnum'],
+                'atom_globals': list(ub['atom_globals']),  # heavy atoms, for backmapping
                 'pos': _bead_position(mol, conf, ub['atom_globals']),
             })
 

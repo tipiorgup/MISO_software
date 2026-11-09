@@ -8,6 +8,6 @@ enumeration (the default) the four polymers are the four face states
     python ../../module_B.py -i dimer_input_file.yaml -n 100 -p 4
     python ../check_glycan_units.py .
 
-Expected: `glcdimer_face_states.csv` lists 00, 01, 10, 11; the log reports
+Expected: `glcdimer_face_states.csv` lists 00, 01, 10, 11 as accepted; the log reports
 "Face state requested XX, assembled XX" for each polymer; every unit is
 beta-D-Glc. `DEFAULT_COMPRESSION_STEPS=60` makes the run take about a minute.

@@ -290,9 +290,44 @@ def extract_initial_ring_coms_from_monomers(molecule_data_dict, final_no_h, pyra
 # CHAIN BUILDING
 # ============================================================================
 
-def build_glycan_chain(molecule_data_dict, config, iterations):
+def plan_face_states(molecule_data_dict, config, n_polymers, seed=0):
+    """
+    Decide which face state each polymer is built in.
+
+    Returns
+    -------
+    (mol_order, states)
+        mol_order : monomers in positioning order (root first); this is also
+                    the character order of the face labels ('0' = +1 face up).
+        states    : list of {mol_name: +1 or -1}, at most n_polymers long and
+                    never longer than the number of distinct states, 2^k for
+                    k monomers with a ring.
+    """
+    from src.rotation_optimization.rotation.rotation_optimization import ring_atom_order
+    rotation_definitions = [tuple(link) for link in config['direction']]
+    mol_order = building_chain.chain_molecule_order(
+        rotation_definitions, config['root_mol'], molecule_data_dict)
+    faceable = [m for m in mol_order
+                if m in molecule_data_dict and ring_atom_order(molecule_data_dict[m]) is not None]
+    states = building_chain.generate_face_states(mol_order, n_polymers, seed=seed, faceable=faceable)
+    return mol_order, states
+
+
+def chain_coordinates(chain_dict, mol_order):
+    """Concatenated absolute coordinates of the monomers in mol_order."""
+    return np.vstack([np.asarray(chain_dict[m]['absolute_coordinates'], dtype=float)
+                      for m in mol_order if m in chain_dict])
+
+
+def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, seed=None):
     """
     Align molecules and create glycosidic bonds.
+
+    face_state : dict or None
+        {mol_name: +1 or -1}, the face each ring must present upward
+        (see plan_face_states).  None keeps the previous behaviour.
+    seed : int or None
+        Seed for the fallback rotation sampling.
     
     Returns:
         tuple: (chain_dict, bonds_glyco, sorted_linkages)
@@ -326,7 +361,9 @@ def build_glycan_chain(molecule_data_dict, config, iterations):
         rotation_definitions,
         root_mol=config['root_mol'],
         iterations=iterations,
-        orientation_constraints=None
+        orientation_constraints=None,
+        face_state=face_state,
+        seed=seed
     )
     
     print("\nCreating glycosidic bonds...")

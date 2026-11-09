@@ -114,6 +114,30 @@ python module_B.py \
 | `--input_file` / `-i` | required | Path to the YAML configuration file |
 | `--iterations` / `-n` | 100 | Rotation search samples per monomer during alignment |
 | `--n_polymers` / `-p` | 5 | Number of independent polymer structures to generate |
+| `--faces` | `enumerate` | `enumerate`: every polymer is built in a different face state (see below). `legacy`: previous behaviour |
+| `--seed` | 0 | Seed for face state sampling and fallback rotations; same seed, same polymers |
+| `--duplicate_rmsd` | 0.25 | Assembled polymers closer than this (A) to an earlier one are reported as near duplicates |
+
+### Structural diversity: face states
+
+A sugar ring deposited on a surface can lie with either face up.  A face
+state assigns one face to every ring: `0` = oriented ring normal (O5, C1 to C5
+order) pointing up, `1` = pointing down, one character per monomer in
+positioning order (root first).  A glucose dimer has four states: 00, 01,
+10, 11.
+
+With `--faces enumerate` polymer *i* is built in state *i*: every monomer,
+the root included, is rotated about its fixed experimental COM so that it
+presents its face, with its linkage carbons aimed at their partners.  If
+`--n_polymers` is at least 2^k (k rings) all states are built, in binary
+order, and the run is capped at 2^k polymers; otherwise the all `0` state
+plus a seeded random sample of distinct states.  The chosen states are
+written to `<prefix>_face_states.csv`, and the log reports the requested and
+assembled state of each polymer.
+
+States that differ by turning the whole molecule over (00 and 11 for a
+dimer) share the same internal conformation but present opposite faces to
+the surface, so they are distinct adsorption structures.
 
 ### Running on a cluster (LoadLeveler)
 

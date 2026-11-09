@@ -121,6 +121,27 @@ def parse_arguments():
         default=False,
         help="Enable stochastic kicks during phase 1 minimization to escape torsional local minima"
     )
+    parser.add_argument(
+        "--faces",
+        choices=["enumerate", "legacy"],
+        default="enumerate",
+        help="enumerate: each polymer is built in a different face state "
+             "(which face of every ring points up: 00, 01, 10, 11 for a dimer). "
+             "legacy: previous behaviour, polymers differ only by random fallback sampling."
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Seed for face state sampling and fallback rotations (default: 0)"
+    )
+    parser.add_argument(
+        "--duplicate_rmsd",
+        type=float,
+        default=0.25,
+        help="Assembled polymers closer than this RMSD (Angstrom) to an earlier "
+             "polymer are reported as duplicates (default: 0.25)"
+    )
     args = parser.parse_args()
     return args
 
@@ -212,6 +233,32 @@ def main():
 
     all_polymer_results = []
 
+    # ------------------------------------------------------------------------
+    # Face states: one per polymer, so polymers differ structurally
+    # ------------------------------------------------------------------------
+    face_states = None
+    face_mol_order = []
+    assembled_coords = []          # (polymer_idx, label, coords) for duplicate checks
+    if sugars and args.faces == "enumerate":
+        face_mol_order, face_states = lpf.plan_face_states(
+            molecule_data_dict, config, args.n_polymers, seed=args.seed)
+        n_distinct = len(face_states)
+        print("\n" + "="*70)
+        print("FACE STATES")
+        print("="*70)
+        print(f"  Monomer order: {' '.join(face_mol_order)}   ('0' = face +1 up, '1' = face -1 up)")
+        if n_distinct < args.n_polymers:
+            print(f"  Only {n_distinct} distinct face states exist; "
+                  f"generating {n_distinct} polymers instead of {args.n_polymers}")
+            args.n_polymers = n_distinct
+        with open(f"{base_name}_face_states.csv", "w") as fh:
+            fh.write("polymer,label," + ",".join(face_mol_order) + "\n")
+            for i, st in enumerate(face_states, 1):
+                label = lpf.building_chain.face_state_label(st, face_mol_order)
+                print(f"  Polymer {i}: {label}")
+                fh.write(f"{i},{label}," + ",".join(str(st[m]) for m in face_mol_order) + "\n")
+        print(f"  Saved: {base_name}_face_states.csv")
+
     for polymer_idx in range(1, args.n_polymers + 1):
 
         print("\n" + "#"*70)
@@ -235,9 +282,29 @@ def main():
                 with timer.section(f"{tag} Phase 2: Structure Assembly", level=2):
                     if sugars:
                         with timer.section(f"{tag}   Chain building (rotation/alignment)", level=3):
+                            face_state = face_states[polymer_idx - 1] if face_states else None
                             chain_dict, bonds_glyco, sorted_linkages = lpf.build_glycan_chain(
-                                molecule_data_dict, config, args.iterations
+                                molecule_data_dict, config, args.iterations,
+                                face_state=face_state,
+                                seed=args.seed * 1000 + polymer_idx
                             )
+                            if face_state is not None:
+                                label = lpf.building_chain.face_state_label(face_state, face_mol_order)
+                                got = {m: lpf.building_chain.face_sign(chain_dict[m])
+                                       for m in face_mol_order if m in chain_dict}
+                                got_label = ''.join('1' if got.get(m, 1) == -1 else '0'
+                                                    for m in face_mol_order)
+                                print(f"\n  Face state requested {label}, assembled {got_label}"
+                                      + ("" if got_label == label else "   <-- MISMATCH"))
+                                coords = lpf.chain_coordinates(chain_dict, face_mol_order)
+                                for prev_idx, prev_label, prev in assembled_coords:
+                                    if prev.shape == coords.shape:
+                                        rmsd = float(np.sqrt(((prev - coords) ** 2).sum(axis=1).mean()))
+                                        if rmsd < args.duplicate_rmsd:
+                                            print(f"  WARNING: polymer {polymer_idx} ({label}) is within "
+                                                  f"{rmsd:.2f} A of polymer {prev_idx} ({prev_label}): "
+                                                  f"near duplicate")
+                                assembled_coords.append((polymer_idx, label, coords))
                         with timer.section(f"{tag}   Phosphate linkages", level=3):
                             phosphate_bonds_with_names, unbonded_monomers = lpf.add_phosphate_linkages(
                                 config, molecule_data_dict, chain_dict

@@ -17,10 +17,14 @@ def units(f):
     cut = []
     for a in m.GetAtoms():
         if a.GetSymbol() != 'O' or a.IsInRing(): continue
-        cs = [n for n in a.GetNeighbors() if n.GetSymbol() == 'C' and n.IsInRing()]
+        # ring carbons, or an exocyclic carbon on a ring (C6 in 1->6 linkages)
+        cs = [n for n in a.GetNeighbors() if n.GetSymbol() == 'C' and
+              (n.IsInRing() or any(nn.IsInRing() for nn in n.GetNeighbors()))]
         if len(cs) != 2: continue
         # acceptor carbon = the one without a ring oxygen neighbour
         acc = [c for c in cs if not any(n.GetSymbol() == 'O' and n.IsInRing() for n in c.GetNeighbors())]
+        if len(acc) != 1:
+            continue
         if acc: cut.append(m.GetBondBetweenAtoms(a.GetIdx(), acc[0].GetIdx()).GetIdx())
     frag = Chem.FragmentOnBonds(m, cut, addDummies=True)
     out = []
@@ -39,7 +43,9 @@ def units(f):
         mm = rw.GetMol(); Chem.SanitizeMol(mm)
         s = Chem.MolToSmiles(mm)
         enant = Chem.MolToSmiles(Chem.MolFromSmiles(glc.replace('@@', '!').replace('@', '@@').replace('!', '@')))
-        out.append('beta-D-Glc' if s == glc else ('L-enantiomer' if s == enant else s))
+        alpha = Chem.MolToSmiles(Chem.MolFromSmiles('C([C@@H]1[C@H]([C@@H]([C@H]([C@H](O1)O)O)O)O)O'))
+        out.append('beta-D-Glc' if s == glc else 'alpha-D-Glc (C1 inverted)' if s == alpha
+                   else 'L-enantiomer' if s == enant else s)
     return out
 for f in sorted(glob.glob(sys.argv[1] + '/*_optimized.sdf')):
     print(f.split('/')[-1][:12], units(f))

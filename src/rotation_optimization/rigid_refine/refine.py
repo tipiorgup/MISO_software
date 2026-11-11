@@ -401,6 +401,39 @@ class RigidRefine:
         ceiling its final height.  Then a last relaxation with both held."""
         cfg = self.cfg
         t0 = time.perf_counter()
+        pos_start = None            # set after the lift: stages measure the press
+        stages = []
+
+        def _stage(name, s, slab, ceil):
+            rig = bead_rigidity(s.pos, self.bs, pos_start)
+            heavy = [i for b in self.bs.beads for i in b.heavy]
+            moved = float(np.sqrt(((s.pos[heavy] - pos_start[heavy]) ** 2).sum(axis=1).mean()))
+            faces_ok = True
+            for k, b in enumerate(self.bs.beads):
+                if b.ring is None or self.faces[k] == 0:
+                    continue
+                nrm = oriented_normal(s.pos[b.ring])
+                if nrm is not None and np.sign(nrm[2]) != self.faces[k]:
+                    faces_ok = False
+            worst = 0.0
+            for l in self.links:
+                r1 = np.linalg.norm(s.pos[l['cd']] - s.pos[l['o']])
+                r2 = np.linalg.norm(s.pos[l['o']] - s.pos[l['ca']])
+                worst = max(worst, float(max(r1, r2) - cfg.site_bond))
+            E, parts = self.energy(s, slab, ceil)
+            row = {'stage': name, 'max_rigid_rmsd': max((r['rmsd'] for r in rig), default=0.0),
+                   'mirror': any(r['mirror'] for r in rig), 'moved_rmsd': moved,
+                   'faces_ok': faces_ok, 'worst_stretch': worst,
+                   'max_xy_drift': float(np.linalg.norm(s.pivots[:, :2] - self.target_xy, axis=1).max()),
+                   'z_min': float(s.pos[:, 2].min()), 'z_max': float(s.pos[:, 2].max()),
+                   'E': E, 'ff': parts['ff'], 'ext': parts['ext'], 'xy': parts['xy'],
+                   'face': parts['face'], 'site': parts['site'], 't': time.perf_counter() - t0}
+            stages.append(row)
+            if cfg.verbose:
+                print(f"  [{name:<8}] rigid rmsd {row['max_rigid_rmsd']:.1e}  moved {moved:5.2f} A  "
+                      f"faces {'ok' if faces_ok else 'LOST'}  stretch {worst:+.3f}  "
+                      f"xy {row['max_xy_drift']:.2f}  z {row['z_min']:.2f}..{row['z_max']:.2f}  "
+                      f"ff {parts['ff']:.1f}  site {parts['site']:.1f}  {row['t']:.1f} s")
 
         lift = cfg.floor_z + cfg.start_clearance - float(st.pos[:, 2].min())
         if lift > 0:
@@ -414,6 +447,8 @@ class RigidRefine:
         ceiling = max(self.ceiling, float(st.pos[:, 2].max() + cfg.slab_start_offset))
         slab_stop = self.ceiling - self.t_max - cfg.slab_stop_margin
         E0, parts0 = self.energy(st, slab_z, ceiling)
+        pos_start = st.pos.copy()
+        _stage('start', st, slab_z, ceiling)
         if cfg.verbose:
             print(f"  lifted by {max(lift, 0):.2f} A; z range {st.pos[:, 2].min():.2f} .. "
                   f"{st.pos[:, 2].max():.2f} A")
@@ -433,8 +468,10 @@ class RigidRefine:
             if cfg.verbose and n_inc % 40 == 0:
                 print(f"    slab {slab_z:6.2f} A  ceiling {ceiling:5.2f} A  E = {E:10.3f}  "
                       f"z range {st.pos[:, 2].min():.2f} .. {st.pos[:, 2].max():.2f}")
+        _stage('press', st, slab_z, ceiling)
         st, E, _, conv = self.descend(st, slab_z, ceiling, cfg.final_iters)
         E, parts = self.energy(st, slab_z, ceiling)
+        _stage('final', st, slab_z, ceiling)
         if cfg.verbose:
             print(f"  pressed: E = {E:.3f} (ff {parts['ff']:.2f}, ext {parts['ext']:.2f}, "
                   f"xy {parts['xy']:.3f}, face {parts['face']:.3f}), "
@@ -445,6 +482,7 @@ class RigidRefine:
             slab_z, ceiling = -1e3, 1e3          # slab and ceiling removed, floor and gravity stay
             st, E, _, conv = self.descend(st, slab_z, ceiling, cfg.release_iters)
             E, parts = self.energy(st, slab_z, ceiling)
+            _stage('release', st, slab_z, ceiling)
             if cfg.verbose:
                 print(f"  released: E = {E:.3f} (ff {parts['ff']:.2f}, ext {parts['ext']:.2f}, "
                       f"xy {parts['xy']:.3f}, face {parts['face']:.3f}), "
@@ -453,7 +491,7 @@ class RigidRefine:
                       f"{time.perf_counter() - t0:.1f} s")
         if cfg.trajectory_path and frames:
             _write_frames(self.mol, frames, cfg.trajectory_path)
-        return st, {'energy_initial': E0, 'energy_final': E, 'parts': parts,
+        return st, {'energy_initial': E0, 'energy_final': E, 'parts': parts, 'stages': stages,
                     'slab_z': slab_z, 'ceiling': ceiling, 'converged': conv,
                     'slab_increments': n_inc, 'seconds': time.perf_counter() - t0}
 

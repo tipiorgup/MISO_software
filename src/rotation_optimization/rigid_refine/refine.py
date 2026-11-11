@@ -20,6 +20,16 @@ Energy
                                                forms as force_field_optimization
       + k_xy  * sum_beads max(0, |dxy| - r0)^2     experimental xy
       + k_face * sum_beads max(0, margin - face * n_z)^2   keep the assembled face
+      + k_site * sum_linkages (|O - S_donor|^2 + |O - S_acceptor|^2)
+                                               the bridging O is tied to the two
+                                               hydroxyl sites it replaced; each
+                                               site is a body fixed point of its
+                                               bead (fourth tetrahedral direction
+                                               at the linkage carbon), so the O
+                                               cannot cross to the H side of a
+                                               linkage carbon and invert it, and
+                                               a stretched linkage shares its
+                                               stretch between the two C-O bonds
       + phi restraint per linkage              flat bottom torsion restraint
                                                added to the MMFF force field
 
@@ -76,6 +86,12 @@ class RigidRefineConfig:
     face_margin: float = 0.5
     k_phi: float = 0.02                    # kcal/mol/deg^2 outside the window; 0 disables
     phi_window: float = 25.0
+    # Bridging O to hydroxyl site springs (kcal/mol/A^2 per site); 0 disables.
+    # MMFF bond terms are about 10x stiffer, so the lengths stay MMFF's and the
+    # springs fix the direction (stereo at both linkage carbons) and share the
+    # stretch.  k_site 50 at a 0.3 A site offset costs 4.5 kcal/mol.
+    k_site: float = 50.0
+    site_bond: float = 1.43                # C-O distance at which the site sits
     phi_ref_alpha: float = 70.0
     phi_ref_beta: float = -70.0
 
@@ -230,6 +246,34 @@ class RigidRefine:
         self.t_max = max(self.thickness) if self.thickness else 2.0
         self.ceiling = cfg.ceiling_z if cfg.ceiling_z is not None else self.t_max + cfg.ceiling_margin
 
+        # Hydroxyl sites: for each linkage, the point where the replaced
+        # hydroxyl oxygen sat at the donor and at the acceptor carbon, as body
+        # fixed vectors (relative to the bead pivot, in the start orientation).
+        # site = C + site_bond * u, u opposite to the mean unit vector towards
+        # the carbon's three remaining neighbours (fourth tetrahedral position).
+        conf = mol.GetConformer()
+        pos0 = np.array([list(conf.GetAtomPosition(i)) for i in range(self.n)])
+        self.sites = []                     # (link index, bead index, body vector, carbon atom)
+        for li, l in enumerate(linkages):
+            for c, bk in ((l['cd'], l['donor']), (l['ca'], l['acceptor'])):
+                b = beadset.beads[bk]
+                nbrs = [a.GetIdx() for a in mol.GetAtomWithIdx(c).GetNeighbors()
+                        if a.GetIdx() != l['o'] and a.GetIdx() in b.atoms]
+                if len(nbrs) < 2:
+                    continue
+                u = np.zeros(3)
+                for nb_ in nbrs:
+                    v = pos0[nb_] - pos0[c]
+                    u += v / np.linalg.norm(v)
+                nu = np.linalg.norm(u)
+                if nu < 1e-6:
+                    continue
+                site = pos0[c] - cfg.site_bond * u / nu
+                self.sites.append((li, bk, site - b.pivot, c))
+
+    def _site_world(self, st: _State, bk: int, body: np.ndarray):
+        return st.pivots[bk] + st.rots[bk] @ body
+
     # -- energy -------------------------------------------------------------
 
     def energy(self, st: _State, slab_z: float, ceiling_z: float):
@@ -248,7 +292,13 @@ class RigidRefine:
             if nrm is None:
                 continue
             e_face += self.cfg.k_face * max(0.0, self.cfg.face_margin - self.faces[k] * nrm[2]) ** 2
-        return e_ff + e_ext + e_xy + e_face, {'ff': e_ff, 'ext': e_ext, 'xy': e_xy, 'face': e_face}
+        e_site = 0.0
+        if self.cfg.k_site > 0:
+            for li, bk, body, _ in self.sites:
+                d = pos[self.links[li]['o']] - self._site_world(st, bk, body)
+                e_site += self.cfg.k_site * float(d @ d)
+        return (e_ff + e_ext + e_xy + e_face + e_site,
+                {'ff': e_ff, 'ext': e_ext, 'xy': e_xy, 'face': e_face, 'site': e_site})
 
     # -- generalized forces -------------------------------------------------
 
@@ -276,6 +326,14 @@ class RigidRefine:
                     if viol > 0:
                         dE_dnz = -2.0 * self.cfg.k_face * viol * self.faces[k]
                         T[k] -= dE_dnz * np.cross(nrm, np.array([0.0, 0.0, 1.0]))
+        if self.cfg.k_site > 0:
+            for li, bk, body, _ in self.sites:
+                o = self.links[li]['o']
+                sw = self._site_world(st, bk, body)
+                fs = -2.0 * self.cfg.k_site * (pos[o] - sw)   # force on the oxygen
+                f[o] += fs
+                F[bk] -= fs                                     # reaction on the bead
+                T[bk] += np.cross(sw - st.pivots[bk], -fs)
         dxy = st.pivots[:, :2] - self.target_xy
         r = np.linalg.norm(dxy, axis=1)
         out = r > self.cfg.r0_xy
@@ -501,6 +559,19 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
                            'z': float(st.pivots[k][2]), 'z_start': float(b.pivot[2]),
                            'Q': Q, 'theta': th})
     link_rows = linkage_report(st.pos, links, bs)
+    # Site angles: angle at each linkage carbon between the C-O bond and the
+    # direction to the hydroxyl site it replaced.  Near 0 is right; above 90
+    # means the oxygen crossed to the hydrogen side and the carbon is inverted.
+    for li, bk, body, c in engine.sites:
+        sw = engine._site_world(st, bk, body)
+        o = links[li]['o']
+        v1, v2 = st.pos[o] - st.pos[c], sw - st.pos[c]
+        ang = float(np.degrees(np.arccos(np.clip(
+            v1 @ v2 / (np.linalg.norm(v1) * np.linalg.norm(v2)), -1, 1))))
+        key = 'site_angle_donor' if c == links[li]['cd'] else 'site_angle_acceptor'
+        link_rows[li][key] = ang
+    for r in link_rows:
+        r['stereo_ok'] = max(r.get('site_angle_donor', 0.0), r.get('site_angle_acceptor', 0.0)) < 90.0
     e_mmff = float(engine.ff_plain.CalcEnergy(st.pos.ravel().tolist()))
     e_mmff0 = float(engine.ff_plain.CalcEnergy(pos0.ravel().tolist()))
     report = {'run': run, 'beads': beads_rows, 'linkages': link_rows,
@@ -508,6 +579,7 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
               'template_deviation_before': pre,
               'max_rigid_rmsd': max((r['rmsd'] for r in rig), default=0.0),
               'faces_kept': all(r['face_kept'] for r in beads_rows),
+              'stereo_ok': all(r['stereo_ok'] for r in link_rows),
               'ceiling': engine.ceiling, 'thickness': engine.thickness}
     if cfg.verbose:
         print(f"  MMFF energy (no restraints): {e_mmff0:.2f} -> {e_mmff:.2f} kcal/mol")
@@ -522,5 +594,7 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
         for r in link_rows:
             print(f"    {r['name']:<28} C-O {r['r_donor']:.3f}/{r['r_acceptor']:.3f} A "
                   f"(stretch {r['stretch']:+.3f}) C-O-C {r['angle']:.1f}  "
-                  + (f"phi {r['phi']:.0f} ({r['anomer']})" if r['phi'] is not None else ''))
+                  + (f"phi {r['phi']:.0f} ({r['anomer']})  " if r['phi'] is not None else '')
+                  + f"site {r.get('site_angle_donor', 0):.0f}/{r.get('site_angle_acceptor', 0):.0f}"
+                  + ('' if r['stereo_ok'] else ' INVERTED'))
     return mol, report

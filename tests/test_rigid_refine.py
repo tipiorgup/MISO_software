@@ -191,6 +191,9 @@ def test_rigid_refine_keeps_templates_faces_and_linkage(dimer_states):
         out, rep = refine_structure(with_h, no_h, chain_dict, glyco, config=cfg)
         assert rep['max_rigid_rmsd'] < 1e-9, label
         assert rep['faces_kept'], label
+        assert rep['stereo_ok'], label
+        for r in rep['linkages']:
+            assert r['site_angle_donor'] < 30 and r['site_angle_acceptor'] < 30, (label, r)
         for r in rep['template_deviation_before']:
             assert r['rmsd'] is not None and r['rmsd'] < 1e-3 and not r['mirror'], label
         for r in rep['linkages']:

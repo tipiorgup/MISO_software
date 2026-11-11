@@ -220,3 +220,34 @@ def test_face_states_remain_distinct_after_refine(dimer_states):
         for b in labels[i + 1:]:
             rmsd = np.sqrt(((outs[a] - outs[b]) ** 2).sum(axis=1).mean())
             assert rmsd > 1.0, (a, b, rmsd)
+
+
+def test_state_quaternion_and_com_reproduce_refined_coordinates(dimer_states):
+    """(template, COM, quaternion) per sugar must rebuild the refined atoms, and
+    chain_dict must carry the refined state after REFINE."""
+    import copy
+    from scipy.spatial.transform import Rotation as Rot
+    label, chain_dict, no_h, with_h, glyco = dimer_states[2]
+    chain_before = copy.deepcopy(chain_dict)
+    mol = Chem.Mol(with_h)
+    pdb_export.propagate_residue_info_to_h(no_h, mol)
+    bs = build_beads(mol, pdb_export.build_residue_index(mol), chain_dict, verbose=False)
+    cfg = RigidRefineConfig(verbose=False)
+    out, rep = refine_structure(with_h, no_h, chain_dict, glyco, config=cfg)
+    pos = out.GetConformer().GetPositions()
+    for b, r in zip(bs.beads, rep['state']):
+        assert r['bead'] == b.name
+        R = Rot.from_quat(r['refine_quaternion']).as_matrix()
+        rebuilt = np.asarray(r['com']) + b.body @ R.T
+        assert np.abs(rebuilt - pos[b.atoms]).max() < 1e-8, label
+        # chain_dict updated: COM moved with the bead, quaternion composed on the old one
+        md, md0 = chain_dict[b.name], chain_before[b.name]
+        assert np.allclose(md['COM'], r['com'])
+        q_expected = (Rot.from_matrix(R) * Rot.from_quat(md0['quaternion'])).as_quat()
+        q_got = np.asarray(md['quaternion'])
+        assert np.allclose(q_got, q_expected) or np.allclose(q_got, -q_expected)
+        # the unit's own coordinates followed the same rigid motion
+        rel0 = np.asarray(md0['absolute_coordinates']) - np.asarray(md0['COM'])
+        assert np.abs(np.asarray(md['absolute_coordinates']) - (np.asarray(md['COM']) + rel0 @ R.T)).max() < 1e-8
+        # and the bead really moved (z dropped in the press)
+        assert r['com'][2] < r['com_start'][2]

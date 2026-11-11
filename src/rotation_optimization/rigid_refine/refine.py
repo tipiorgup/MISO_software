@@ -55,6 +55,7 @@ from scipy.spatial.transform import Rotation as Rot
 from .beads import (BeadSet, bead_rigidity, build_beads, find_linkages,
                     oriented_normal, ring_pucker, template_deviation)
 from ..structure import pdb_export
+from ..geometry.geometry_utils import rotate_molecule_around_com
 
 
 @dataclass
@@ -583,6 +584,33 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
         conf.SetAtomPosition(i, st.pos[i].tolist())
 
     rig = bead_rigidity(st.pos, bs, pos0)
+
+    # Rigid body state per bead: the rotation accumulated during REFINE (the
+    # start orientation is the identity) and the final pivot.  Written back to
+    # chain_dict so the unit's quaternion, COM and coordinates describe the
+    # refined structure: (template, COM, quaternion) per sugar is the complete
+    # description of a polymer and what a score should consume.
+    state_rows = []
+    for k, b in enumerate(bs.beads):
+        q = Rot.from_matrix(st.rots[k]).as_quat()        # x, y, z, w (scipy order)
+        new_com = st.pivots[k]
+        if chain_dict is not None and b.name in chain_dict:
+            md = chain_dict[b.name]
+            if 'quaternion' not in md:
+                md['quaternion'] = [0.0, 0.0, 0.0, 1.0]
+            if md.get('COM') is None:
+                md['COM'] = b.pivot.tolist()
+            upd = rotate_molecule_around_com(md, st.rots[k])    # about the old COM
+            shift = new_com - np.asarray(md['COM'], dtype=float)
+            upd['absolute_coordinates'] = (np.asarray(upd['absolute_coordinates']) + shift).tolist()
+            upd['COM'] = new_com.tolist()
+            upd['refine_rotation_quaternion'] = q.tolist()   # REFINE's own rotation, start = identity
+            chain_dict[b.name] = upd
+            q_total = upd['quaternion']
+        else:
+            q_total = q.tolist()
+        state_rows.append({'bead': b.name, 'com': new_com.tolist(), 'com_start': b.pivot.tolist(),
+                           'refine_quaternion': q.tolist(), 'quaternion': list(q_total)})
     faces_now = []
     for k, b in enumerate(bs.beads):
         n = oriented_normal(st.pos[b.ring]) if b.ring is not None else None
@@ -612,7 +640,7 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
         r['stereo_ok'] = max(r.get('site_angle_donor', 0.0), r.get('site_angle_acceptor', 0.0)) < 90.0
     e_mmff = float(engine.ff_plain.CalcEnergy(st.pos.ravel().tolist()))
     e_mmff0 = float(engine.ff_plain.CalcEnergy(pos0.ravel().tolist()))
-    report = {'run': run, 'beads': beads_rows, 'linkages': link_rows,
+    report = {'run': run, 'beads': beads_rows, 'linkages': link_rows, 'state': state_rows,
               'energy_mmff': e_mmff, 'energy_mmff_before': e_mmff0,
               'template_deviation_before': pre,
               'max_rigid_rmsd': max((r['rmsd'] for r in rig), default=0.0),

@@ -574,7 +574,18 @@ def main():
                          f"{int(rep['faces_kept'])},{rep['energy_mmff']:.2f},"
                          f"{rep['energy_mmff_before']:.2f},{stretch:.3f},{drift:.3f},"
                          f"{max(rep['thickness']):.2f},{rep['run']['seconds']:.1f}\n")
+        state_path = f"{base_name}_rigid_state.csv"
+        with open(state_path, "w") as fh:
+            fh.write("polymer,face_state,bead,com_x,com_y,com_z,qx,qy,qz,qw,"
+                     "refine_qx,refine_qy,refine_qz,refine_qw\n")
+            for pidx, label, rep in rigid_log:
+                for r in rep.get('state', []):
+                    c, q, rq = r['com'], r['quaternion'], r['refine_quaternion']
+                    fh.write(f"{pidx},{label},{r['bead']},{c[0]:.4f},{c[1]:.4f},{c[2]:.4f},"
+                             f"{q[0]:.6f},{q[1]:.6f},{q[2]:.6f},{q[3]:.6f},"
+                             f"{rq[0]:.6f},{rq[1]:.6f},{rq[2]:.6f},{rq[3]:.6f}\n")
         print(f"\nRigid REFINE summary -> {path}")
+        print(f"Rigid body state (COM + quaternion per sugar) -> {state_path}")
         for pidx, label, rep in rigid_log:
             print(f"  polymer {pidx} {label}: MMFF {rep['energy_mmff']:.1f} kcal/mol, "
                   f"faces kept {rep['faces_kept']}, worst stretch "

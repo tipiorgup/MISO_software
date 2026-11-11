@@ -166,6 +166,28 @@ def parse_arguments():
         help="Face states kept in reserve per requested polymer, to replace rejected "
              "states (default: 4)"
     )
+    parser.add_argument(
+        "--refine",
+        choices=["rigid", "atom", "auto"],
+        default="auto",
+        help="rigid: REFINE with rigid sugar beads (templates kept exactly, xy at the "
+             "experimental position, z free, bridging oxygens free). atom: the previous "
+             "atom level MMFF minimisation and Langevin MD. auto (default): rigid for "
+             "sugar only systems, atom when a peptide or lipids are present."
+    )
+    parser.add_argument(
+        "--r0_xy",
+        type=float,
+        default=0.5,
+        help="Rigid REFINE: free radius (Angstrom) of each sugar COM around its "
+             "experimental xy before the restraint acts (default: 0.5)"
+    )
+    parser.add_argument(
+        "--ceiling_margin",
+        type=float,
+        default=1.0,
+        help="Rigid REFINE: ceiling height above the thickest rigid sugar (Angstrom, default: 1.0)"
+    )
     args = parser.parse_args()
     return args
 
@@ -264,6 +286,7 @@ def main():
     face_mol_order = []
     assembled_coords = []          # (polymer_idx, label, coords) for duplicate checks
     state_log = []                 # (label, status, polymer_idx, worst_gap, reason)
+    rigid_log = []                 # (polymer_idx, label, rigid REFINE report)
     if sugars and args.faces == "enumerate":
         face_mol_order, face_states, screening = lpf.plan_face_states(
             molecule_data_dict, config, args.n_polymers, seed=args.seed,
@@ -306,6 +329,8 @@ def main():
 
         name = f"{base_name}_p{polymer_idx}"
         tag = f"P{polymer_idx}"
+        face_label = (lpf.building_chain.face_state_label(face_state, face_mol_order)
+                      if face_state is not None else '')
 
         try:
             with timer.section(f"{tag} total", level=1):
@@ -461,27 +486,49 @@ def main():
                             fixed_atoms = list(set(fixed_atoms + petn_n_indices))
                         reference_normals = None
 
-                    with timer.section(f"{tag}   Geometry check/fix", level=3):
-                        final_with_h = lpf.check_and_fix_geometry(final_with_h)
+                    refine_mode = args.refine
+                    if refine_mode == "auto":
+                        refine_mode = "rigid" if (sugars and peptide_data is None
+                                                  and not all_lipids) else "atom"
+                    print(f"\n  REFINE mode: {refine_mode}")
 
-                    with timer.section(f"{tag}   Ring COM extraction", level=3):
-                        initial_ring_coms = lpf.extract_initial_ring_coms_from_monomers(
-                            molecule_data_dict,
-                            final_no_h,
-                            pyranose_rings_no_h
-                        )
+                    if refine_mode == "rigid":
+                        # No check_and_fix_geometry here: fix_overlapping_atoms moves
+                        # atoms, and the rigid path must start from the templates.
+                        with timer.section(f"{tag}   Rigid body REFINE", level=3):
+                            from src.rotation_optimization.rigid_refine import (
+                                refine_structure, RigidRefineConfig)
+                            rigid_cfg = RigidRefineConfig(
+                                r0_xy=args.r0_xy, ceiling_margin=args.ceiling_margin)
+                            optimized_mol, rigid_report = refine_structure(
+                                final_with_h, final_no_h, chain_dict,
+                                [tuple(link) for link in config.get('glycosidic_bonds', [])],
+                                fixed_atoms=fixed_atoms, config=rigid_cfg)
+                            success = (rigid_report['max_rigid_rmsd'] < 1e-6
+                                       and rigid_report['faces_kept'])
+                            rigid_log.append((polymer_idx, face_label, rigid_report))
+                    else:
+                        with timer.section(f"{tag}   Geometry check/fix", level=3):
+                            final_with_h = lpf.check_and_fix_geometry(final_with_h)
 
-                    with timer.section(f"{tag}   Force field optimization (total)", level=3):
-                        optimized_mol, success = lpf.run_optimization(
-                            final_with_h, fixed_atoms, reference_normals,
-                            name, conformers_selection, molecule_data_dict,
-                            lipid_tail_indices,
-                            pyranose_rings_no_h=pyranose_rings_no_h,
-                            initial_ring_coms=initial_ring_coms,
-                            stm_npy_path=stm_npz_path,
-                            enable_phase1_kicks=args.phase1_kicks,
-                            torsion_constraints=torsion_constraints
-                        )
+                        with timer.section(f"{tag}   Ring COM extraction", level=3):
+                            initial_ring_coms = lpf.extract_initial_ring_coms_from_monomers(
+                                molecule_data_dict,
+                                final_no_h,
+                                pyranose_rings_no_h
+                            )
+
+                        with timer.section(f"{tag}   Force field optimization (total)", level=3):
+                            optimized_mol, success = lpf.run_optimization(
+                                final_with_h, fixed_atoms, reference_normals,
+                                name, conformers_selection, molecule_data_dict,
+                                lipid_tail_indices,
+                                pyranose_rings_no_h=pyranose_rings_no_h,
+                                initial_ring_coms=initial_ring_coms,
+                                stm_npy_path=stm_npz_path,
+                                enable_phase1_kicks=args.phase1_kicks,
+                                torsion_constraints=torsion_constraints
+                            )
 
                     with timer.section(f"{tag}   Save results", level=3):
                         lpf.save_optimization_results(
@@ -514,6 +561,24 @@ def main():
                 'success': False,
                 'error': str(e)
             })
+
+    if rigid_log:
+        path = f"{base_name}_rigid_refine.csv"
+        with open(path, "w") as fh:
+            fh.write("polymer,face_state,rigid_ok,faces_kept,mmff_energy_kcal,mmff_energy_before,"
+                     "worst_linkage_stretch_A,max_xy_drift_A,thickness_A,seconds\n")
+            for pidx, label, rep in rigid_log:
+                stretch = max((r['stretch'] for r in rep['linkages']), default=0.0)
+                drift = max((r['xy_drift'] for r in rep['beads']), default=0.0)
+                fh.write(f"{pidx},{label},{int(rep['max_rigid_rmsd'] < 1e-6)},"
+                         f"{int(rep['faces_kept'])},{rep['energy_mmff']:.2f},"
+                         f"{rep['energy_mmff_before']:.2f},{stretch:.3f},{drift:.3f},"
+                         f"{max(rep['thickness']):.2f},{rep['run']['seconds']:.1f}\n")
+        print(f"\nRigid REFINE summary -> {path}")
+        for pidx, label, rep in rigid_log:
+            print(f"  polymer {pidx} {label}: MMFF {rep['energy_mmff']:.1f} kcal/mol, "
+                  f"faces kept {rep['faces_kept']}, worst stretch "
+                  f"{max((r['stretch'] for r in rep['linkages']), default=0.0):+.3f} A")
 
     if state_log:
         with open(f"{base_name}_face_states.csv", "w") as fh:

@@ -82,18 +82,30 @@ def test_sampling_respects_allowed_faces():
     assert all(s['S3'] == -1 and s['S7'] == 1 for s in states)
 
 
-def test_joint_rotation_closes_valid_and_rejects_invalid_branch_state():
+def test_joint_rotation_closes_valid_and_reports_open_invalid_branch_state():
+    """A valid face state closes every linkage.  An invalid one (wrong face
+    at the branch point) keeps its faces, since the face is the hypothesis,
+    and is accepted with its unclosable linkages listed as open (built with
+    long bonds, reported as stretch).  The strict old behaviour is still
+    available through max_gap."""
     mol, data = _templates(BRANCH_POS)
     scr = screen_faces(data, BRANCH_LINKS)
     good = scr['S1']['valid'][0]
-    for s1_face, expect_valid in ((good, True), (-good, False)):
+    for s1_face, expect_closed in ((good, True), (-good, False)):
         state = {'S0': 1, 'S1': s1_face, 'S2': 1, 'S5': -1}
         chain = _build(data, state)
         new, rep = _quiet(joint_rigid_rotation, chain, BRANCH_LINKS, state)
-        assert rep['valid'] == expect_valid, (s1_face, rep)
-        if expect_valid:
+        assert rep['valid'], (s1_face, rep)
+        assert rep['faces_kept'], (s1_face, rep)
+        if expect_closed:
+            assert not rep['open'], rep
             assert rep['worst_gap'] < 2.6
             assert rep['min_nonbonded'] > 2.5
+        else:
+            assert rep['open'], rep
+            assert rep['worst_gap'] > 2.86
+            _, strict = _quiet(joint_rigid_rotation, chain, BRANCH_LINKS, state, max_gap=3.0)
+            assert not strict['valid'] and 'linkage open' in strict['reason']
         # rigid: COMs and every internal distance unchanged
         for m in chain:
             a = np.asarray(chain[m]['absolute_coordinates'])

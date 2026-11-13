@@ -131,7 +131,7 @@ def parse_arguments():
     parser.add_argument(
         "--faces",
         choices=["enumerate", "legacy"],
-        default="enumerate",
+        default=None,
         help="enumerate: each polymer is built in a different face state "
              "(which face of every ring points up: 00, 01, 10, 11 for a dimer). "
              "legacy: previous behaviour, polymers differ only by random fallback sampling."
@@ -139,44 +139,47 @@ def parse_arguments():
     parser.add_argument(
         "--seed",
         type=int,
-        default=0,
+        default=None,
         help="Seed for face state sampling and fallback rotations (default: 0)"
     )
     parser.add_argument(
         "--duplicate_rmsd",
         type=float,
-        default=0.25,
+        default=None,
         help="Assembled polymers closer than this RMSD (Angstrom) to an earlier "
              "polymer are reported as duplicates (default: 0.25)"
     )
     parser.add_argument(
         "--no_screen",
-        action="store_true",
+        action="store_true", default=None,
         help="Do not pre screen faces per sugar (try every face state)"
     )
     parser.add_argument(
         "--no_joint_rotation",
-        action="store_true",
+        action="store_true", default=None,
         help="Skip the joint rotation of all sugars about their fixed COMs after assembly"
     )
     parser.add_argument(
         "--max_gap",
         type=float,
-        default=3.0,
+        default=None,
         help="Reject a face state if any linkage C...C stays above this after the joint "
-             "rotation (Angstrom, default: 3.0)"
+             "rotation (Angstrom, default: 6.0). A linkage the layout cannot close "
+             "(2.86 A is the strict limit) is accepted below this, built with a long "
+             "bond and reported as stretch; REFINE then shares the error between the "
+             "bond and the xy positions (see --k_xy)."
     )
     parser.add_argument(
         "--pool_factor",
         type=int,
-        default=4,
+        default=None,
         help="Face states kept in reserve per requested polymer, to replace rejected "
              "states (default: 4)"
     )
     parser.add_argument(
         "--refine",
         choices=["rigid", "atom", "auto"],
-        default="auto",
+        default=None,
         help="rigid: REFINE with rigid sugar beads (templates kept exactly, xy at the "
              "experimental position, z free, bridging oxygens free). atom: the previous "
              "atom level MMFF minimisation and Langevin MD. auto (default): rigid for "
@@ -185,17 +188,62 @@ def parse_arguments():
     parser.add_argument(
         "--r0_xy",
         type=float,
-        default=0.5,
+        default=None,
         help="Rigid REFINE: free radius (Angstrom) of each sugar COM around its "
              "experimental xy before the restraint acts (default: 0.5)"
     )
     parser.add_argument(
+        "--k_xy",
+        type=float,
+        default=None,
+        help="Rigid REFINE: stiffness (kcal/mol/A^2) of the xy restraint outside r0_xy "
+             "(default: 50). Decides where a too long linkage puts its error: low values "
+             "move the sugars off their circles and keep the bond short, high values keep "
+             "the circles and stretch the bond."
+    )
+    parser.add_argument(
         "--ceiling_margin",
         type=float,
-        default=1.0,
+        default=None,
         help="Rigid REFINE: ceiling height above the thickest rigid sugar (Angstrom, default: 1.0)"
     )
     args = parser.parse_args()
+    return args
+
+
+BUILD_OPTION_DEFAULTS = {
+    'faces': 'enumerate', 'seed': 0, 'duplicate_rmsd': 0.25, 'no_screen': False,
+    'no_joint_rotation': False, 'max_gap': 6.0, 'pool_factor': 4, 'refine': 'auto',
+    'r0_xy': 0.5, 'k_xy': 50.0, 'ceiling_margin': 1.0,
+}
+
+
+def apply_build_options(args, config):
+    """Fill options the command line left unset from the yaml's ``build_options``
+    section, then from BUILD_OPTION_DEFAULTS.  Lets a front end that only writes
+    the yaml set every build option.  Command line always wins."""
+    opts = config.get('build_options') or {}
+    unknown = sorted(set(opts) - set(BUILD_OPTION_DEFAULTS))
+    if unknown:
+        print(f"  ! build_options: unknown keys ignored: {', '.join(unknown)}")
+    for key, dflt in BUILD_OPTION_DEFAULTS.items():
+        if getattr(args, key, None) is None:
+            val = opts.get(key, dflt)
+            if isinstance(dflt, bool):
+                val = bool(val)
+            elif isinstance(dflt, float):
+                val = float(val)
+            elif isinstance(dflt, int):
+                val = int(val)
+            setattr(args, key, val)
+    if args.faces not in ('enumerate', 'legacy'):
+        raise ValueError(f"build_options.faces must be enumerate or legacy, got {args.faces!r}")
+    if args.refine not in ('rigid', 'atom', 'auto'):
+        raise ValueError(f"build_options.refine must be rigid, atom or auto, got {args.refine!r}")
+    src = {k: ('cli' if k in opts and getattr(args, k) != opts[k] else 'yaml' if k in opts else 'default')
+           for k in BUILD_OPTION_DEFAULTS}
+    print("\nBuild options: " + ", ".join(f"{k}={getattr(args, k)}" + (f" ({src[k]})" if src[k] != 'default' else '')
+                                          for k in BUILD_OPTION_DEFAULTS))
     return args
 
 
@@ -214,6 +262,7 @@ def main():
     # ========================================================================
     args = parse_arguments()
     config = lpf.load_config(args.input_file)
+    args = apply_build_options(args, config)
 
     # Extract configuration parameters
     sugars = config.get('sugars', {})
@@ -313,6 +362,14 @@ def main():
                     face = ''.join('0' if f == 1 else '1' for f in sc['valid'])
                     print(f"    {m}: {sc['note']} (allowed {face}; slack face0 "
                           f"{sc['slack'][1]:+.2f} A, face1 {sc['slack'][-1]:+.2f} A)")
+            far = [m for m in face_mol_order
+                   if screening.get(m, {}).get('note') == 'neither face fits']
+            if far:
+                print(f"  ! Layout check: {', '.join(far)} cannot close a linkage in either face "
+                      f"(the circles are further apart than the rigid templates reach by the "
+                      f"slack above). Such linkages are built with a long bond, accepted up to "
+                      f"max_gap = {args.max_gap:.1f} A C...C, and reported as stretch; REFINE then "
+                      f"shares the error between the bond and the xy positions (k_xy).")
         if len(face_states) < args.n_polymers:
             print(f"  Only {len(face_states)} possible face states; "
                   f"generating at most {len(face_states)} polymers instead of {args.n_polymers}")
@@ -512,7 +569,8 @@ def main():
                             from src.rotation_optimization.rigid_refine import (
                                 refine_structure, RigidRefineConfig)
                             rigid_cfg = RigidRefineConfig(
-                                r0_xy=args.r0_xy, ceiling_margin=args.ceiling_margin)
+                                r0_xy=args.r0_xy, k_xy=args.k_xy,
+                                ceiling_margin=args.ceiling_margin)
                             optimized_mol, rigid_report = refine_structure(
                                 final_with_h, final_no_h, chain_dict,
                                 [tuple(link) for link in config.get('glycosidic_bonds', [])],

@@ -8,8 +8,7 @@ glycosidic oxygen as the donor's O1, are rigid.
     cd tests/glycolipid
     python ../../module_B.py -i gl_input_file.yaml -n 100 -p 2
 
-Expected: `REFINE mode: rigid` without any flag (auto picks the rigid engine
-whenever there are sugars; only a peptide sends a run to the atom level
-path), 3 beads, the PEtN nitrogen fixed, rigid RMSD 1e-15 A, faces kept,
+Expected: `REFINE mode: rigid` without any flag (rigid is the default; a
+system without sugars falls back to the atom level path), 3 beads, the PEtN nitrogen fixed, rigid RMSD 1e-15 A, faces kept,
 C-O-C between 95 and 135 degrees.  The layout is synthetic, so the KDO
 linkage stretches (reported) and the sugars drift about 1 to 1.5 A in xy.

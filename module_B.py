@@ -179,12 +179,13 @@ def parse_arguments():
     parser.add_argument(
         "--refine",
         choices=["rigid", "atom", "auto"],
-        default="auto",
-        help="rigid: REFINE with rigid sugar beads (templates kept exactly, glycosidic O "
-             "rigid in its donor, xy at the experimental position, z free; lipids, PEtN, "
-             "phosphates free). atom: the previous atom level MMFF minimisation and "
-             "Langevin MD. auto (default): rigid whenever there are sugars, atom only "
-             "when a peptide is present."
+        default="rigid",
+        help="rigid (default): REFINE with rigid sugar beads (templates kept exactly, "
+             "glycosidic O rigid in its donor, xy at the experimental position, z free; "
+             "lipids, PEtN, phosphates and peptides free). atom: the previous atom level "
+             "MMFF minimisation and Langevin MD. auto: rigid whenever there are sugars, "
+             "atom when a peptide is present. A system without sugars has nothing to "
+             "keep rigid and always uses atom."
     )
     parser.add_argument(
         "--r0_xy",
@@ -214,7 +215,7 @@ def parse_arguments():
 
 BUILD_OPTION_DEFAULTS = {
     'faces': 'enumerate', 'seed': 0, 'duplicate_rmsd': 0.25, 'no_screen': False,
-    'no_joint_rotation': False, 'max_gap': 6.0, 'pool_factor': 4, 'refine': 'auto',
+    'no_joint_rotation': False, 'max_gap': 6.0, 'pool_factor': 4, 'refine': 'rigid',
     'r0_xy': 0.5, 'k_xy': 50.0, 'ceiling_margin': 1.0,
 }
 
@@ -223,7 +224,7 @@ def apply_build_options(args, config, argv=None):
     """Let the yaml's ``build_options`` section override the parser defaults.
 
     The parser carries the real defaults, so ``parse_arguments()`` alone gives
-    a complete, valid configuration (faces=enumerate, refine=auto, ...).  A
+    a complete, valid configuration (faces=enumerate, refine=rigid, ...).  A
     value from the yaml replaces the default only for options that were not
     typed on the command line; a typed flag always wins.  This lets a front
     end that only writes the yaml set every build option, and keeps the
@@ -568,16 +569,20 @@ def main():
 
                     refine_mode = args.refine
                     if refine_mode == "auto":
-                        # Rigid whenever there are sugars: lipids, PEtN and phosphates
-                        # are free particles in the rigid engine (MMFF on all atoms),
-                        # only the sugar templates are rigid.  Glycopeptides still go
-                        # through the atom level path until the engine has been run
-                        # on one (linker rings frozen, trans amide restraints).
+                        # Rigid whenever there are sugars; a peptide goes to the atom
+                        # level path (linker rings frozen, trans amide restraints).
                         refine_mode = "rigid" if (sugars and peptide_data is None) else "atom"
                         if sugars and peptide_data is not None:
-                            print("  (auto: peptide present, atom level REFINE; pass "
-                                  "--refine rigid or build_options.refine: rigid to force "
-                                  "the rigid engine, untested with peptides)")
+                            print("  (auto: peptide present, atom level REFINE)")
+                    if refine_mode == "rigid" and not sugars:
+                        # Nothing to keep rigid (pure peptide): the rigid engine would
+                        # find no bead.
+                        print("  (no sugars in this system: atom level REFINE)")
+                        refine_mode = "atom"
+                    elif refine_mode == "rigid" and peptide_data is not None:
+                        print("  (rigid REFINE with a peptide: peptide atoms are free "
+                              "particles, linker ring atoms stay fixed; not yet validated "
+                              "on a glycopeptide)")
                     print(f"\n  REFINE mode: {refine_mode}")
 
                     if refine_mode == "rigid":

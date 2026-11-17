@@ -131,7 +131,7 @@ def parse_arguments():
     parser.add_argument(
         "--faces",
         choices=["enumerate", "legacy"],
-        default=None,
+        default="enumerate",
         help="enumerate: each polymer is built in a different face state "
              "(which face of every ring points up: 00, 01, 10, 11 for a dimer). "
              "legacy: previous behaviour, polymers differ only by random fallback sampling."
@@ -139,30 +139,30 @@ def parse_arguments():
     parser.add_argument(
         "--seed",
         type=int,
-        default=None,
+        default=0,
         help="Seed for face state sampling and fallback rotations (default: 0)"
     )
     parser.add_argument(
         "--duplicate_rmsd",
         type=float,
-        default=None,
+        default=0.25,
         help="Assembled polymers closer than this RMSD (Angstrom) to an earlier "
              "polymer are reported as duplicates (default: 0.25)"
     )
     parser.add_argument(
         "--no_screen",
-        action="store_true", default=None,
+        action="store_true",
         help="Do not pre screen faces per sugar (try every face state)"
     )
     parser.add_argument(
         "--no_joint_rotation",
-        action="store_true", default=None,
+        action="store_true",
         help="Skip the joint rotation of all sugars about their fixed COMs after assembly"
     )
     parser.add_argument(
         "--max_gap",
         type=float,
-        default=None,
+        default=6.0,
         help="Reject a face state if any linkage C...C stays above this after the joint "
              "rotation (Angstrom, default: 6.0). A linkage the layout cannot close "
              "(2.86 A is the strict limit) is accepted below this, built with a long "
@@ -172,14 +172,14 @@ def parse_arguments():
     parser.add_argument(
         "--pool_factor",
         type=int,
-        default=None,
+        default=4,
         help="Face states kept in reserve per requested polymer, to replace rejected "
              "states (default: 4)"
     )
     parser.add_argument(
         "--refine",
         choices=["rigid", "atom", "auto"],
-        default=None,
+        default="auto",
         help="rigid: REFINE with rigid sugar beads (templates kept exactly, glycosidic O "
              "rigid in its donor, xy at the experimental position, z free; lipids, PEtN, "
              "phosphates free). atom: the previous atom level MMFF minimisation and "
@@ -189,14 +189,14 @@ def parse_arguments():
     parser.add_argument(
         "--r0_xy",
         type=float,
-        default=None,
+        default=0.5,
         help="Rigid REFINE: free radius (Angstrom) of each sugar COM around its "
              "experimental xy before the restraint acts (default: 0.5)"
     )
     parser.add_argument(
         "--k_xy",
         type=float,
-        default=None,
+        default=50.0,
         help="Rigid REFINE: stiffness (kcal/mol/A^2) of the xy restraint outside r0_xy "
              "(default: 50). Decides where a too long linkage puts its error: low values "
              "move the sugars off their circles and keep the bond short, high values keep "
@@ -205,7 +205,7 @@ def parse_arguments():
     parser.add_argument(
         "--ceiling_margin",
         type=float,
-        default=None,
+        default=1.0,
         help="Rigid REFINE: ceiling height above the thickest rigid sugar (Angstrom, default: 1.0)"
     )
     args = parser.parse_args()
@@ -219,17 +219,30 @@ BUILD_OPTION_DEFAULTS = {
 }
 
 
-def apply_build_options(args, config):
-    """Fill options the command line left unset from the yaml's ``build_options``
-    section, then from BUILD_OPTION_DEFAULTS.  Lets a front end that only writes
-    the yaml set every build option.  Command line always wins."""
+def apply_build_options(args, config, argv=None):
+    """Let the yaml's ``build_options`` section override the parser defaults.
+
+    The parser carries the real defaults, so ``parse_arguments()`` alone gives
+    a complete, valid configuration (faces=enumerate, refine=auto, ...).  A
+    value from the yaml replaces the default only for options that were not
+    typed on the command line; a typed flag always wins.  This lets a front
+    end that only writes the yaml set every build option, and keeps the
+    behaviour of any caller that never reads the yaml section.
+    """
+    import sys as _sys
+    argv = list(_sys.argv[1:] if argv is None else argv)
+    typed = {a.split('=', 1)[0].lstrip('-') for a in argv if a.startswith('--')}
     opts = config.get('build_options') or {}
     unknown = sorted(set(opts) - set(BUILD_OPTION_DEFAULTS))
     if unknown:
         print(f"  ! build_options: unknown keys ignored: {', '.join(unknown)}")
+    src = {}
     for key, dflt in BUILD_OPTION_DEFAULTS.items():
-        if getattr(args, key, None) is None:
-            val = opts.get(key, dflt)
+        if key in typed:
+            src[key] = 'cli'
+            continue
+        if key in opts:
+            val = opts[key]
             if isinstance(dflt, bool):
                 val = bool(val)
             elif isinstance(dflt, float):
@@ -237,14 +250,16 @@ def apply_build_options(args, config):
             elif isinstance(dflt, int):
                 val = int(val)
             setattr(args, key, val)
+            src[key] = 'yaml'
+        else:
+            src[key] = 'default'
     if args.faces not in ('enumerate', 'legacy'):
         raise ValueError(f"build_options.faces must be enumerate or legacy, got {args.faces!r}")
     if args.refine not in ('rigid', 'atom', 'auto'):
         raise ValueError(f"build_options.refine must be rigid, atom or auto, got {args.refine!r}")
-    src = {k: ('cli' if k in opts and getattr(args, k) != opts[k] else 'yaml' if k in opts else 'default')
-           for k in BUILD_OPTION_DEFAULTS}
-    print("\nBuild options: " + ", ".join(f"{k}={getattr(args, k)}" + (f" ({src[k]})" if src[k] != 'default' else '')
-                                          for k in BUILD_OPTION_DEFAULTS))
+    print("\nBuild options: " + ", ".join(
+        f"{k}={getattr(args, k)}" + (f" ({src[k]})" if src[k] != 'default' else '')
+        for k in BUILD_OPTION_DEFAULTS))
     return args
 
 

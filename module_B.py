@@ -180,10 +180,11 @@ def parse_arguments():
         "--refine",
         choices=["rigid", "atom", "auto"],
         default=None,
-        help="rigid: REFINE with rigid sugar beads (templates kept exactly, xy at the "
-             "experimental position, z free, bridging oxygens free). atom: the previous "
-             "atom level MMFF minimisation and Langevin MD. auto (default): rigid for "
-             "sugar only systems, atom when a peptide or lipids are present."
+        help="rigid: REFINE with rigid sugar beads (templates kept exactly, glycosidic O "
+             "rigid in its donor, xy at the experimental position, z free; lipids, PEtN, "
+             "phosphates free). atom: the previous atom level MMFF minimisation and "
+             "Langevin MD. auto (default): rigid whenever there are sugars, atom only "
+             "when a peptide is present."
     )
     parser.add_argument(
         "--r0_xy",
@@ -552,8 +553,16 @@ def main():
 
                     refine_mode = args.refine
                     if refine_mode == "auto":
-                        refine_mode = "rigid" if (sugars and peptide_data is None
-                                                  and not all_lipids) else "atom"
+                        # Rigid whenever there are sugars: lipids, PEtN and phosphates
+                        # are free particles in the rigid engine (MMFF on all atoms),
+                        # only the sugar templates are rigid.  Glycopeptides still go
+                        # through the atom level path until the engine has been run
+                        # on one (linker rings frozen, trans amide restraints).
+                        refine_mode = "rigid" if (sugars and peptide_data is None) else "atom"
+                        if sugars and peptide_data is not None:
+                            print("  (auto: peptide present, atom level REFINE; pass "
+                                  "--refine rigid or build_options.refine: rigid to force "
+                                  "the rigid engine, untested with peptides)")
                     print(f"\n  REFINE mode: {refine_mode}")
 
                     if refine_mode == "rigid":

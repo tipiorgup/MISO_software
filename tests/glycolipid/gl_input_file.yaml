@@ -1,0 +1,30 @@
+sxm_file: 'glycolipid.sxm'
+circle_input_path: 'gl_coordinates.csv'
+stm_grid_path: null
+sugars:
+  GlcN: 'C([C@@H]1[C@H]([C@@H]([C@H]([C@@H](O1)O)N)O)O)O'
+  KDO: 'O=C(O)[C@]1(O)C[C@@H](O)[C@H](O)[C@H](O1)[C@H](O)CO'
+experimental_positions:
+  GlcN: [0, 1]
+  KDO: 2
+conformer_parameters:
+  num_conformers: 30
+  max_keep: 1
+conformer_selection:
+  strategy: lowest_energy
+root_mol: 'GlcN_0'
+direction:
+  - ['GlcN_1', 'C1', 'GlcN_0', 'C6']
+  - ['KDO', 'C1', 'GlcN_1', 'C6']
+glycosidic_bonds:
+  - ['GlcN_1', 'C1', 'GlcN_0', 'C6', 'beta', 'GlcN-GlcN beta(1-6)']
+  - ['KDO', 'C1', 'GlcN_1', 'C6', 'alpha', 'KDO-GlcN alpha(2-6)']
+Lipids:
+  - connection: ['GlcN_0', 'C2']
+    connection_anchor: 'sugar'
+    linkage: 'amide'
+    direction: [3]
+    n_carbons: 12
+PEtN:
+  - connection: ['KDO', 'C6']
+    direction: [4]

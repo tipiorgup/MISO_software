@@ -193,7 +193,11 @@ def test_rigid_refine_keeps_templates_faces_and_linkage(dimer_states):
         assert rep['faces_kept'], label
         assert rep['stereo_ok'], label
         for r in rep['linkages']:
-            assert r['site_angle_donor'] < 30 and r['site_angle_acceptor'] < 30, (label, r)
+            # the glycosidic O is rigid in the donor bead: exact C1-O geometry;
+            # the linkage strain sits at the acceptor carbon and stays on the
+            # correct side of it (well below 90 degrees)
+            assert r['site_angle_donor'] == 0.0 and 1.38 < r['r_donor'] < 1.46, (label, r)
+            assert r['site_angle_acceptor'] < 50, (label, r)
         for r in rep['template_deviation_before']:
             assert r['rmsd'] is not None and r['rmsd'] < 1e-3 and not r['mirror'], label
         for r in rep['linkages']:
@@ -251,3 +255,26 @@ def test_state_quaternion_and_com_reproduce_refined_coordinates(dimer_states):
         assert np.abs(np.asarray(md['absolute_coordinates']) - (np.asarray(md['COM']) + rel0 @ R.T)).max() < 1e-8
         # and the bead really moved (z dropped in the press)
         assert r['com'][2] < r['com_start'][2]
+
+
+def test_glycolipid_runs_rigid_by_default(tmp_path):
+    """Lipids, PEtN and KDO: auto mode must pick the rigid engine, the three
+    sugars (KDO included) must stay rigid, faces kept, no linear linkage."""
+    import csv
+    import shutil
+    import subprocess
+    src = os.path.join(HERE, 'glycolipid')
+    for f in ('gl_input_file.yaml', 'gl_coordinates.csv'):
+        shutil.copy(os.path.join(src, f), tmp_path)
+    log = subprocess.run([sys.executable, os.path.join(ROOT, 'module_B.py'),
+                          '-i', 'gl_input_file.yaml', '-n', '100', '-p', '1'],
+                         cwd=tmp_path, capture_output=True, text=True, timeout=900)
+    assert log.returncode == 0, log.stderr[-2000:]
+    assert 'REFINE mode: rigid' in log.stdout
+    assert 'Beads: 3 sugar units' in log.stdout
+    assert 'PIPELINE COMPLETE - 1 optimized polymers' in log.stdout
+    rows = list(csv.DictReader(open(tmp_path / 'glycolipid_rigid_refine.csv')))
+    assert len(rows) == 1 and rows[0]['rigid_ok'] == '1' and rows[0]['faces_kept'] == '1'
+    angles = [float(line.split('C-O-C')[1].split()[0]) for line in log.stdout.splitlines()
+              if 'C-O-C' in line and 'stretch' in line]
+    assert angles and all(85 < a < 160 for a in angles), angles

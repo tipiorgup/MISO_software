@@ -162,7 +162,16 @@ def resolve_root_molecule(linkage_definitions, root_mol, molecule_data_dict):
 
 
 def topological_sort_linkages(linkage_definitions, root_mol):
-    """Order linkages so every acceptor is positioned before its donor."""
+    """
+    Order linkages so every linkage touches the chain built so far.
+
+    The links keep their own direction (donor, acceptor), so bond creation is
+    unchanged.  A link may point toward the root (acceptor already in the chain)
+    or away from it (donor already in the chain, as when the root sits in the
+    middle of a trimer).  Both are followed; use placement_links() to get the
+    direction in which the new molecule is positioned.  Links that cannot be
+    reached from the root are returned last and reported, never dropped.
+    """
     sorted_linkages = []
     in_chain = {root_mol}
     remaining = list(linkage_definitions)
@@ -171,17 +180,45 @@ def topological_sort_linkages(linkage_definitions, root_mol):
         initial_len = len(remaining)
         for link in remaining[:]:
             donor, dc, acceptor, ac, anom, name = link
-            # Coordinate targets are always "available"
-            # Molecule targets need to be in chain first
-            if isinstance(acceptor, (list, np.ndarray)) or acceptor in in_chain:
+            toward_root = isinstance(acceptor, (list, np.ndarray)) or acceptor in in_chain
+            away_from_root = (not toward_root) and isinstance(acceptor, str) and donor in in_chain
+            if toward_root:
                 sorted_linkages.append(link)
                 in_chain.add(donor)
+                remaining.remove(link)
+            elif away_from_root:
+                sorted_linkages.append(link)
+                in_chain.add(acceptor)
                 remaining.remove(link)
 
         if len(remaining) == initial_len:
             print(f"\nWARNING: Could not position all molecules. Remaining: {[l[0] for l in remaining]}")
+            sorted_linkages.extend(remaining)
             break
     return sorted_linkages
+
+
+def placement_links(sorted_linkages, root_mol):
+    """
+    Rows [child, child_carbon, parent, parent_carbon, anomer, name] in the order
+    the molecules are positioned: the child is placed onto the already placed
+    parent.  A link that points away from the root is reversed here, for
+    positioning only (the carbon to carbon distance is symmetric); the bond
+    itself is still made in the direction given in the YAML.
+    """
+    placed = {root_mol}
+    out = []
+    for link in sorted_linkages:
+        donor, dc, acceptor, ac, anom, name = link
+        if isinstance(acceptor, (list, np.ndarray)) or acceptor in placed:
+            out.append(link)
+            placed.add(donor)
+        elif isinstance(acceptor, str) and donor in placed:
+            out.append([acceptor, ac, donor, dc, anom, name])
+            placed.add(acceptor)
+        else:
+            out.append(link)
+    return out
 
 
 def chain_molecule_order(linkage_definitions, root_mol, molecule_data_dict):
@@ -192,7 +229,7 @@ def chain_molecule_order(linkage_definitions, root_mol, molecule_data_dict):
     links = normalize_linkage_definitions(linkage_definitions)
     root = resolve_root_molecule(links, root_mol, molecule_data_dict)
     order = [root]
-    for link in topological_sort_linkages(links, root):
+    for link in placement_links(topological_sort_linkages(links, root), root):
         if link[0] not in order:
             order.append(link[0])
     return order
@@ -312,6 +349,8 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
     # ========================================================================
     # BUILD LINKAGE MAP: Collect all bonds per molecule
     # ========================================================================
+    bond_links = sorted_linkages            # YAML direction (bonding, root orientation)
+    sorted_linkages = placement_links(bond_links, root_mol)   # child onto parent
     molecule_linkage_map = {}
     for donor, dc, acceptor, ac, anom, name in sorted_linkages:
         if donor not in molecule_linkage_map:
@@ -359,7 +398,7 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
         want = face_state[root_mol]
         oriented = None
         if not root_orientation:
-            oriented = _orient_root_for_face(chain_dict[root_mol], root_mol, sorted_linkages,
+            oriented = _orient_root_for_face(chain_dict[root_mol], root_mol, bond_links,
                                              molecule_data_dict, want, iterations, seed)
         if oriented is not None:
             chain_dict[root_mol] = oriented
@@ -494,7 +533,7 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
                     chain_list, fixed_com,
                     target_orientation=target_orientation,
                     n_samples=iterations,
-                    existing_linkages=sorted_linkages, future_bonds_to_this_mol=future_bonds_to_this_mol
+                    existing_linkages=bond_links, future_bonds_to_this_mol=future_bonds_to_this_mol
                 )
 
             elif face_state is not None and face_state.get(donor_mol) in (1, -1):
@@ -574,12 +613,17 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
     
     print(f"\n{'='*70}")
     print(f"ALIGNMENT COMPLETE")
+    linked = {m for l in bond_links for m in (l[0], l[2]) if isinstance(m, str)}
+    absent = sorted(linked - set(chain_dict))
+    if absent:
+        raise ValueError(f"Molecules in the linkages were not positioned: {', '.join(absent)}. "
+                         f"Check that root_mol connects to every sugar through the glycosidic bonds.")
     print(f"  Monomers positioned: {len(chain_dict)}")
     if orientation_constraints:
         print(f"  Orientation constraints: {len(orientation_constraints)}")
     print("="*70)
     
-    return chain_dict, sorted_linkages
+    return chain_dict, bond_links
 
 def align_and_position_molecules_TOP_N_POLYMERS(
         molecule_data_dict, linkage_definitions,
@@ -702,22 +746,8 @@ def align_and_position_molecules_TOP_N_POLYMERS(
     # ========================================================================
     # TOPOLOGICAL SORT
     # ========================================================================
-    sorted_linkages = []
-    in_chain = {root_mol}
-    remaining = list(linkage_definitions)
-    
-    while remaining:
-        initial_len = len(remaining)
-        for link in remaining[:]:
-            donor, dc, acceptor, ac, anom, name = link
-            if isinstance(acceptor, (list, np.ndarray)) or acceptor in in_chain:
-                sorted_linkages.append(link)
-                in_chain.add(donor)
-                remaining.remove(link)
-        
-        if len(remaining) == initial_len:
-            print(f"\nWARNING: Could not position all molecules. Remaining: {[l[0] for l in remaining]}")
-            break
+    bond_links = topological_sort_linkages(linkage_definitions, root_mol)
+    sorted_linkages = placement_links(bond_links, root_mol)   # child onto parent
     
     # ========================================================================
     # BUILD LINKAGE MAP
@@ -982,7 +1012,7 @@ def align_and_position_molecules_TOP_N_POLYMERS(
     print(f"  Monomers per polymer: {len(mol_order)}")
     print(f"{'='*70}")
     
-    return polymer_list, sorted_linkages
+    return polymer_list, bond_links
 
 def create_glycosidic_bonds_in_chain(chain_dict, linkage_definitions):
     """

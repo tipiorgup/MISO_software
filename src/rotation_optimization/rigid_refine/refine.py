@@ -58,23 +58,33 @@ from .beads import (BeadSet, attach_bridging_oxygens, bead_rigidity, build_beads
                     find_linkages, oriented_normal, ring_pucker, template_deviation)
 from ..structure import pdb_export
 from ..geometry.geometry_utils import rotate_molecule_around_com
+from ... import constants
 
 
 @dataclass
 class RigidRefineConfig:
-    # External potential (same forms as force_field_optimization)
-    gravity: float = 2.0
+    # External potential (same forms as force_field_optimization).  Gravity,
+    # slab force scale, slab step, slab interval and the number of compression
+    # steps come from src/constants.py, which reads the same environment
+    # variables as the atom level REFINE (DEFAULT_GRAVITY,
+    # DEFAULT_SLAB_FORCE_SCALE, DEFAULT_SLAB_STEP_SIZE,
+    # DEFAULT_SLAB_STEP_INTERVAL, DEFAULT_COMPRESSION_STEPS).
+    gravity: float = constants.DEFAULT_GRAVITY
     use_brightness: bool = True
-    slab_force_scale: float = 50.0
+    slab_force_scale: float = constants.DEFAULT_SLAB_FORCE_SCALE
     floor_z: float = 0.0
     ceiling_z: Optional[float] = None     # None: thickest bead + ceiling_margin
     ceiling_margin: float = 1.0
     slab_start_offset: float = 2.0         # slab starts this far below the lowest atom,
                                            # ceiling this far above the highest
     start_clearance: float = 1.0           # whole structure lifted so its lowest atom sits here above the floor
-    slab_step: float = 0.05
-    slab_interval: int = 10                # descent iterations per slab increment
-    max_slab_increments: int = 400
+    slab_step: float = constants.DEFAULT_SLAB_STEP_SIZE   # minimum rise per increment (A)
+    slab_interval: int = constants.DEFAULT_SLAB_STEP_INTERVAL  # descent iterations per increment
+    # Compression steps = number of press increments.  The press always ends
+    # at its target (slab stop and final ceiling): if compression_steps x
+    # slab_step is too short for the distance, each increment rises by
+    # distance / compression_steps instead, and the log says so.
+    compression_steps: int = constants.DEFAULT_COMPRESSION_STEPS
     slab_stop_margin: float = 0.5          # stop rising when slab + thickest bead + margin reaches ceiling
 
     # Restraints
@@ -87,6 +97,11 @@ class RigidRefineConfig:
     # (cellobiose 00 and 11 collapse onto 10).
     k_face: float = 5000.0
     face_margin: float = 0.5
+    # User orientations (yaml orientation_constraints): 'flat' holds the ring
+    # normal within orient_tol_deg of the sugar's face direction, 'perpendicular'
+    # within orient_tol_deg of the surface plane (no face hold for that sugar).
+    k_orient: float = 5000.0
+    orient_tol_deg: float = 15.0
     k_phi: float = 0.02                    # kcal/mol/deg^2 outside the window; 0 disables
     phi_window: float = 25.0
     # Bridging O to hydroxyl site springs (kcal/mol/A^2 per site); 0 disables.
@@ -199,7 +214,8 @@ class _State:
 # ---------------------------------------------------------------------------
 
 class RigidRefine:
-    def __init__(self, mol, beadset: BeadSet, linkages, cfg: RigidRefineConfig):
+    def __init__(self, mol, beadset: BeadSet, linkages, cfg: RigidRefineConfig,
+                 orientation=None):
         self.mol = mol
         self.bs = beadset
         self.links = linkages
@@ -229,6 +245,18 @@ class RigidRefine:
 
         self.target_xy = np.array([b.pivot[:2] for b in beadset.beads], dtype=float)
         self.faces = np.array([b.face for b in beadset.beads], dtype=float)
+        orientation = dict(orientation or {})
+        self.orient = [orientation.get(b.name) for b in beadset.beads]
+        for k, o in enumerate(self.orient):
+            if o not in (None, 'flat', 'perpendicular'):
+                raise ValueError(f"orientation for {beadset.beads[k].name} must be flat or "
+                                 f"perpendicular, got {o!r}")
+            if o == 'perpendicular':
+                self.faces[k] = 0          # no face: the normal lies in the surface plane
+        cos_t = float(np.cos(np.radians(cfg.orient_tol_deg)))
+        self.sin_tol = float(np.sin(np.radians(cfg.orient_tol_deg)))
+        self.face_margin = np.array([cos_t if o == 'flat' else cfg.face_margin for o in self.orient])
+        self.face_k = np.array([cfg.k_orient if o == 'flat' else cfg.k_face for o in self.orient])
         self.bead_mass = np.array([b.masses.sum() for b in beadset.beads])
         self.bead_inertia = np.array([max(b.inertia, 1.0) for b in beadset.beads])
         self.fixed = np.array(beadset.fixed_atoms, dtype=int)
@@ -290,12 +318,19 @@ class RigidRefine:
         e_xy = self.cfg.k_xy * (np.maximum(0.0, r - self.cfg.r0_xy) ** 2).sum()
         e_face = 0.0
         for k, b in enumerate(self.bs.beads):
-            if b.ring is None or self.faces[k] == 0:
+            if b.ring is None:
+                continue
+            if self.orient[k] == 'perpendicular':
+                nrm = oriented_normal(pos[b.ring])
+                if nrm is not None:
+                    e_face += self.cfg.k_orient * max(0.0, abs(nrm[2]) - self.sin_tol) ** 2
+                continue
+            if self.faces[k] == 0:
                 continue
             nrm = oriented_normal(pos[b.ring])
             if nrm is None:
                 continue
-            e_face += self.cfg.k_face * max(0.0, self.cfg.face_margin - self.faces[k] * nrm[2]) ** 2
+            e_face += self.face_k[k] * max(0.0, self.face_margin[k] - self.faces[k] * nrm[2]) ** 2
         e_site = 0.0
         if self.cfg.k_site > 0:
             for li, bk, body, _ in self.sites:
@@ -331,12 +366,19 @@ class RigidRefine:
             F[k] = fa.sum(axis=0)
             r = pos[b.atoms] - st.pivots[k]
             T[k] = np.cross(r, fa).sum(axis=0)
-            if b.ring is not None and self.faces[k] != 0:
+            if b.ring is not None and self.orient[k] == 'perpendicular':
                 nrm = oriented_normal(pos[b.ring])
                 if nrm is not None:
-                    viol = self.cfg.face_margin - self.faces[k] * nrm[2]
+                    over = abs(nrm[2]) - self.sin_tol
+                    if over > 0:
+                        dE_dnz = 2.0 * self.cfg.k_orient * over * np.sign(nrm[2])
+                        T[k] -= dE_dnz * np.cross(nrm, np.array([0.0, 0.0, 1.0]))
+            elif b.ring is not None and self.faces[k] != 0:
+                nrm = oriented_normal(pos[b.ring])
+                if nrm is not None:
+                    viol = self.face_margin[k] - self.faces[k] * nrm[2]
                     if viol > 0:
-                        dE_dnz = -2.0 * self.cfg.k_face * viol * self.faces[k]
+                        dE_dnz = -2.0 * self.face_k[k] * viol * self.faces[k]
                         T[k] -= dE_dnz * np.cross(nrm, np.array([0.0, 0.0, 1.0]))
         for bk, sw, fr in site_reaction:       # reaction on the acceptor bead at its site
             F[bk] += fr
@@ -463,12 +505,25 @@ class RigidRefine:
                   f"{self.ceiling:.2f} A (thickest bead {self.t_max:.2f} A)")
             print(f"  start: E = {E0:.3f} (ff {parts0['ff']:.2f}, ext {parts0['ext']:.2f}, "
                   f"xy {parts0['xy']:.3f}, face {parts0['face']:.3f})")
+        # Press schedule: compression_steps increments, each followed by
+        # slab_interval descent iterations.  The rise per increment is the
+        # user's slab step, or more if that is too short to reach the target.
+        n_steps = max(1, int(cfg.compression_steps))
+        travel = max(slab_stop - slab_z, ceiling - self.ceiling, 0.0)
+        step = max(cfg.slab_step, travel / n_steps)
+        if cfg.verbose:
+            print(f"  REFINE settings: gravity {cfg.gravity}, slab force scale "
+                  f"{cfg.slab_force_scale}, compression steps {n_steps}, slab step "
+                  f"{cfg.slab_step} A, interval {cfg.slab_interval} descent iterations")
+            if step > cfg.slab_step + 1e-12:
+                print(f"  ! {n_steps} steps of {cfg.slab_step} A cover {n_steps * cfg.slab_step:.2f} A "
+                      f"of the {travel:.2f} A the press needs; using {step:.3f} A per step")
         n_inc = 0
         frames = []
-        while (slab_z < slab_stop or ceiling > self.ceiling) and n_inc < cfg.max_slab_increments:
+        while (slab_z < slab_stop or ceiling > self.ceiling) and n_inc < n_steps:
             st, E, _, _ = self.descend(st, slab_z, ceiling, cfg.slab_interval)
-            slab_z = min(slab_z + cfg.slab_step, slab_stop)
-            ceiling = max(ceiling - cfg.slab_step, self.ceiling)
+            slab_z = min(slab_z + step, slab_stop)
+            ceiling = max(ceiling - step, self.ceiling)
             n_inc += 1
             if cfg.trajectory_path and n_inc % cfg.trajectory_interval == 0:
                 frames.append(st.pos.copy())
@@ -547,7 +602,7 @@ def linkage_report(pos, links, beadset: BeadSet, co_ideal=1.43):
 
 def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=None,
                      fixed_atoms=(), config: Optional[RigidRefineConfig] = None,
-                     residue_index=None):
+                     residue_index=None, orientation=None):
     """
     Rigid body REFINE of an exported structure.
 
@@ -558,6 +613,8 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
     chain_dict : builder unit dicts (experimental COM, brightness, template coords).
     linkage_definitions : config['glycosidic_bonds'] entries, for the anomer per linkage.
     fixed_atoms : atom indices held fixed (linker rings and the like).
+    orientation : {unit name: 'flat' | 'perpendicular'}, the user's orientations
+        (yaml orientation_constraints); held through the press.
 
     Returns (mol_out, report).  mol_out is a copy of mol_h with new coordinates.
     """
@@ -586,7 +643,7 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
         conf.SetAtomPosition(i, pos0[i].tolist())
     pre = template_deviation(mol, bs, chain_dict, verbose=cfg.verbose) if chain_dict else []
 
-    engine = RigidRefine(mol, bs, links, cfg)
+    engine = RigidRefine(mol, bs, links, cfg, orientation=orientation)
     st0 = _State(pos0, bs)
     st, run = engine.run(st0)
 
@@ -628,7 +685,15 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
     beads_rows = []
     for k, b in enumerate(bs.beads):
         Q, th = ring_pucker(st.pos, b.ring) if b.ring is not None else (None, None)
+        orient_dev = None
+        if engine.orient[k] and b.ring is not None:
+            nrm = oriented_normal(st.pos[b.ring])
+            if nrm is not None:
+                nz = abs(float(nrm[2]))
+                orient_dev = float(np.degrees(np.arccos(min(1.0, nz)) if engine.orient[k] == 'flat'
+                                              else np.arcsin(min(1.0, nz))))
         beads_rows.append({'bead': b.name, 'rigid_rmsd': rig[k]['rmsd'],
+                           'orientation': engine.orient[k], 'orientation_dev_deg': orient_dev,
                            'face_start': int(b.face), 'face_end': int(faces_now[k]),
                            'face_kept': int(b.face) == int(faces_now[k]) or b.face == 0,
                            'xy_drift': float(np.linalg.norm(st.pivots[k][:2] - b.pivot[:2])),
@@ -666,6 +731,8 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
                   f"{'+' if r['face_start'] > 0 else '-'}->{'+' if r['face_end'] > 0 else '-'}"
                   f"{'' if r['face_kept'] else ' LOST'}  xy drift={r['xy_drift']:.2f} A  "
                   f"z {r['z_start']:.2f}->{r['z']:.2f} A"
+                  + (f"  {r['orientation']} (off {r['orientation_dev_deg']:.0f} deg)"
+                     if r['orientation'] and r['orientation_dev_deg'] is not None else '')
                   + (f"  Q={r['Q']:.2f} theta={r['theta']:.0f}" if r['Q'] is not None else ''))
         print("  Linkages after REFINE:")
         for r in link_rows:

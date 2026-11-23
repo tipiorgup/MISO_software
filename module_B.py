@@ -603,7 +603,8 @@ def main():
                             optimized_mol, rigid_report = refine_structure(
                                 final_with_h, final_no_h, chain_dict,
                                 [tuple(link) for link in config.get('glycosidic_bonds', [])],
-                                fixed_atoms=fixed_atoms, config=rigid_cfg)
+                                fixed_atoms=fixed_atoms, config=rigid_cfg,
+                                orientation=lpf.orientation_constraints_from_config(config))
                             success = (rigid_report['max_rigid_rmsd'] < 1e-6
                                        and rigid_report['faces_kept'])
                             rigid_log.append((polymer_idx, face_label, rigid_report))

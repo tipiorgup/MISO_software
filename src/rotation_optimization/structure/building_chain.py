@@ -245,8 +245,9 @@ def chain_molecule_order(linkage_definitions, root_mol, molecule_data_dict):
 # character per monomer in chain_molecule_order.
 
 def face_state_label(face_state, mol_order):
-    """'01'-style label for a face state, in *mol_order*."""
-    return ''.join('0' if face_state.get(m, 1) == 1 else '1' for m in mol_order)
+    """'01'-style label for a face state, in *mol_order*: '0' face +1 up,
+    '1' face -1 up, 'p' no face (a perpendicular sugar)."""
+    return ''.join({1: '0', -1: '1', 0: 'p'}.get(face_state.get(m, 1), '0') for m in mol_order)
 
 
 def generate_face_states(mol_order, n_states, seed=0, faceable=None, allowed=None):

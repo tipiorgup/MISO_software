@@ -70,7 +70,8 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                          k_face=200.0, k_clash=1.0,
                          face_margin=0.3, clash_limit=2.9, bonded_clash_limit=2.5,
                          max_iter=4000, tol=1e-7, max_step=0.1,
-                         max_gap=6.0, min_gap=2.1, verbose=True):
+                         max_gap=6.0, min_gap=2.1, orientation=None, orient_tol_deg=15.0,
+                         k_orient=None, verbose=True):
     """
     Rotate every sugar in chain_dict about its COM to close the linkages.
 
@@ -98,6 +99,14 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                  wrong sugar, or sugars that do not bond), hence rejected.
     min_gap    : linkage C...C below which the result is rejected (A); the
                  bridge angle would be far too acute.
+    orientation : {name: 'flat' | 'perpendicular'} or None, the user's
+                 orientations (yaml orientation_constraints).  'flat' holds
+                 the ring normal within orient_tol_deg of the sugar's face
+                 direction (+z or -z from face_state); 'perpendicular' holds
+                 the ring normal within orient_tol_deg of the surface plane
+                 and the sugar has no face.  Held with k_orient (default
+                 k_face).  Reported in report['orientations'], not a reason
+                 to reject.
 
     Returns
     -------
@@ -176,6 +185,19 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                 pairs.append((a, b, lim, mask))
 
     faces = [None if face_state is None else face_state.get(n) for n in names]
+    orientation = dict(orientation or {})
+    for n_, o_ in orientation.items():
+        if o_ not in ('flat', 'perpendicular'):
+            raise ValueError(f"orientation for {n_} must be flat or perpendicular, got {o_!r}")
+    k_or = k_face if k_orient is None else k_orient
+    cos_tol, sin_tol = np.cos(np.radians(orient_tol_deg)), np.sin(np.radians(orient_tol_deg))
+    orient_of = [orientation.get(n) for n in names]
+    # a flat sugar without a face in the state keeps the face it has now
+    for k, n in enumerate(names):
+        if orient_of[k] == 'flat' and faces[k] not in (1, -1) and normals[k] is not None:
+            faces[k] = 1 if normals[k][2] >= 0 else -1
+        if orient_of[k] == 'perpendicular':
+            faces[k] = None
 
     def evaluate(rots):
         pos = [rel[k] @ rots[k].T + coms[k] for k in range(len(names))]
@@ -208,12 +230,21 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                 e += k_link * (d - d_init) ** 2
                 grad[kd][id_] += 2 * k_link * (d - d_init) * v / max(d, 1e-9)
         for k in range(len(names)):
-            if faces[k] in (1, -1) and normals[k] is not None:
-                n = rots[k] @ normals[k]
-                short = face_margin - faces[k] * n[2]
+            if normals[k] is None:
+                continue
+            n = rots[k] @ normals[k]
+            if orient_of[k] == 'perpendicular':
+                over = abs(n[2]) - sin_tol
+                if over > 0:
+                    e += k_or * over ** 2
+                    dE_dnz = 2 * k_or * over * np.sign(n[2])
+                    face_torque[k] += dE_dnz * np.cross(n, [0.0, 0.0, 1.0])
+            elif faces[k] in (1, -1):
+                margin, kk = (cos_tol, k_or) if orient_of[k] == 'flat' else (face_margin, k_face)
+                short = margin - faces[k] * n[2]
                 if short > 0:
-                    e += k_face * short ** 2
-                    dE_dnz = -2 * k_face * short * faces[k]
+                    e += kk * short ** 2
+                    dE_dnz = -2 * kk * short * faces[k]
                     face_torque[k] += dE_dnz * np.cross(n, [0.0, 0.0, 1.0])
         for a, b, lim, mask in pairs:
             A, B = pos[a][heavy[a]], pos[b][heavy[b]]
@@ -286,6 +317,16 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
         d = np.linalg.norm(pos[a][heavy[a]][:, None] - pos[b][heavy[b]][None], axis=2)
         min_nb = min(min_nb, float(d.min()))
 
+    orient_rep = {}
+    for k, n in enumerate(names):
+        if orient_of[k] and normals[k] is not None:
+            nz = float((rots[k] @ normals[k])[2])
+            if orient_of[k] == 'flat':
+                tilt = float(np.degrees(np.arccos(np.clip(abs(nz), -1, 1))))
+            else:
+                tilt = float(np.degrees(np.arcsin(np.clip(abs(nz), -1, 1))))
+            orient_rep[n] = {'target': orient_of[k], 'deviation_deg': tilt,
+                             'kept': tilt <= orient_tol_deg + 5.0}
     open_links = {ln: g for ln, g in gaps.items() if g > CLOSABLE_CC}
     reasons = []
     if worst > max_gap:
@@ -296,7 +337,7 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
         reasons.append("face state could not be kept")
     report = {'valid': not reasons, 'reason': '; '.join(reasons) or 'ok',
               'gaps': gaps, 'worst_gap': worst, 'shortest_gap': shortest,
-              'faces_kept': faces_kept, 'open': open_links,
+              'faces_kept': faces_kept, 'open': open_links, 'orientations': orient_rep,
               'min_nonbonded': min_nb, 'energy': e, 'energy_start': e_start,
               'n_iter': it}
     if verbose:
@@ -306,6 +347,9 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
         nb = f"{min_nb:.2f} A" if np.isfinite(min_nb) else "n/a"
         print(f"  linkage C...C {shortest:.2f} to {worst:.2f} A, faces kept: {faces_kept}, "
               f"closest non bonded heavy atoms {nb}")
+        for n_, r_ in orient_rep.items():
+            print(f"  orientation {n_}: {r_['target']}, off by {r_['deviation_deg']:.1f} deg"
+                  + ('' if r_['kept'] else ' (NOT reached)'))
         if open_links and report['valid']:
             print("  open linkages accepted (layout cannot close them; built with a long bond, "
                   "REFINE shares the error between bond and xy): "

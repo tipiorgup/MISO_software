@@ -290,6 +290,20 @@ def extract_initial_ring_coms_from_monomers(molecule_data_dict, final_no_h, pyra
 # CHAIN BUILDING
 # ============================================================================
 
+def orientation_constraints_from_config(config):
+    """User orientations from the yaml: {sugar: 'flat' | 'perpendicular'}.
+    Empty dict when none are given.  Raises on any other value."""
+    oc = config.get('orientation_constraints') or {}
+    if not isinstance(oc, dict):
+        raise ValueError("orientation_constraints must map sugar names to 'flat' or "
+                         f"'perpendicular', got {oc!r}")
+    for mol, o in oc.items():
+        if o not in ('flat', 'perpendicular'):
+            raise ValueError(f"orientation_constraints[{mol!r}] must be 'flat' or "
+                             f"'perpendicular', got {o!r}")
+    return dict(oc)
+
+
 def _glycosidic_linkages(config):
     """Normalised glycosidic linkages (falls back to 'direction')."""
     links = config.get('glycosidic_bonds') or config['direction']
@@ -321,8 +335,11 @@ def plan_face_states(molecule_data_dict, config, n_polymers, seed=0, pool_factor
     rotation_definitions = [tuple(link) for link in config['direction']]
     mol_order = building_chain.chain_molecule_order(
         rotation_definitions, config['root_mol'], molecule_data_dict)
+    orientation = orientation_constraints_from_config(config)
+    # A perpendicular sugar has no face (its ring normal lies in the surface plane).
     faceable = [m for m in mol_order
-                if m in molecule_data_dict and ring_atom_order(molecule_data_dict[m]) is not None]
+                if m in molecule_data_dict and ring_atom_order(molecule_data_dict[m]) is not None
+                and orientation.get(m) != 'perpendicular']
     screening = None
     allowed = None
     if screen:
@@ -331,6 +348,10 @@ def plan_face_states(molecule_data_dict, config, n_polymers, seed=0, pool_factor
     n_pool = max(n_polymers, pool_factor * n_polymers)
     states = building_chain.generate_face_states(
         mol_order, n_pool, seed=seed, faceable=faceable, allowed=allowed)
+    for st in states:                      # 0 = no face required
+        for m, o in orientation.items():
+            if o == 'perpendicular' and m in st:
+                st[m] = 0
     return mol_order, states, screening
 
 
@@ -379,7 +400,7 @@ def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, 
     
     linkage_definitions = [tuple(link) for link in config['glycosidic_bonds']]
     rotation_definitions = [tuple(link) for link in config['direction']]
-    orientation_constraints = config.get('orientation_constraints', False)
+    orientation_constraints = orientation_constraints_from_config(config)
 
     print(f"\nrotation_definitions (after tuple conversion):")
     for r in rotation_definitions:
@@ -391,7 +412,10 @@ def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, 
         rotation_definitions,
         root_mol=config['root_mol'],
         iterations=iterations,
-        orientation_constraints=None,
+        # Face mode: every sugar is placed by QUEST with its face; the user's
+        # orientations are then held by the joint rotation and REFINE.  Legacy
+        # mode (no face state): the builder's own orientation search.
+        orientation_constraints=None if face_state is not None else (orientation_constraints or None),
         face_state=face_state,
         seed=seed
     )
@@ -400,7 +424,8 @@ def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, 
     if face_state is not None and joint_rotation:
         from src.rotation_optimization.rotation.joint_rotation import joint_rigid_rotation
         chain_dict, report = joint_rigid_rotation(
-            chain_dict, _glycosidic_linkages(config), face_state, max_gap=max_gap)
+            chain_dict, _glycosidic_linkages(config), face_state, max_gap=max_gap,
+            orientation=orientation_constraints)
 
     print("\nCreating glycosidic bonds...")
     bonds_glyco = building_chain.create_glycosidic_bonds_in_chain(

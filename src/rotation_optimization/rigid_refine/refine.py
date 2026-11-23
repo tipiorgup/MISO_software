@@ -75,6 +75,9 @@ class RigidRefineConfig:
     slab_step: float = 0.05
     slab_interval: int = 10                # descent iterations per slab increment
     max_slab_increments: int = 400
+    press_increments: Optional[int] = None  # None: slab_step sets the increments (about 100 for
+                                           # the default heights). N: the same press is spread
+                                           # over N increments (the GUI "compression steps")
     slab_stop_margin: float = 0.5          # stop rising when slab + thickest bead + margin reaches ceiling
 
     # Restraints
@@ -465,10 +468,20 @@ class RigidRefine:
                   f"xy {parts0['xy']:.3f}, face {parts0['face']:.3f})")
         n_inc = 0
         frames = []
-        while (slab_z < slab_stop or ceiling > self.ceiling) and n_inc < cfg.max_slab_increments:
+        slab_step = ceil_step = cfg.slab_step
+        max_inc = cfg.max_slab_increments
+        if cfg.press_increments:
+            n_press = max(int(cfg.press_increments), 1)
+            slab_step = max(slab_stop - slab_z, 0.0) / n_press
+            ceil_step = max(ceiling - self.ceiling, 0.0) / n_press
+            max_inc = max(max_inc, n_press)
+            if cfg.verbose:
+                print(f"  press spread over {n_press} increments "
+                      f"(slab step {slab_step:.4f} A, ceiling step {ceil_step:.4f} A)")
+        while (slab_z < slab_stop or ceiling > self.ceiling) and n_inc < max_inc:
             st, E, _, _ = self.descend(st, slab_z, ceiling, cfg.slab_interval)
-            slab_z = min(slab_z + cfg.slab_step, slab_stop)
-            ceiling = max(ceiling - cfg.slab_step, self.ceiling)
+            slab_z = min(slab_z + slab_step, slab_stop)
+            ceiling = max(ceiling - ceil_step, self.ceiling)
             n_inc += 1
             if cfg.trajectory_path and n_inc % cfg.trajectory_interval == 0:
                 frames.append(st.pos.copy())

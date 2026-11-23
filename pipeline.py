@@ -22,6 +22,7 @@ from src.rotation_optimization.md import ring_functions
 from src.rotation_optimization.md import utils
 from src.rotation_optimization.md.config import OptimizationConfig
 from src import constants
+from src.rotation_optimization.geometry import geometry_utils
 
 
 # ============================================================================
@@ -131,9 +132,49 @@ def extract_monomer_data(conformers):
 # MOLECULE POSITIONING
 # ============================================================================
 
-def translate_conformers_to_positions(monomer_data, experimental_positions, circles):
+def load_orientations(orientation_path):
+    """Load fixed per point rotation matrices from the GUI orientation CSV.
+
+    Columns: a point index ('Point' or the first column) and the row major
+    3x3 rotation R00..R22.  Returns {point_index: (3, 3) array}.  The matrix is
+    applied to a monomer after it is translated onto its experimental circle,
+    about its COM.
+    """
+    df = pd.read_csv(orientation_path)
+    key = 'Point' if 'Point' in df.columns else df.columns[0]
+    rcols = [f'R{i}{j}' for i in range(3) for j in range(3)]
+    missing = [c for c in rcols if c not in df.columns]
+    if missing:
+        raise ValueError(f"orientation CSV {orientation_path} missing columns: {missing}")
+    orientations = {}
+    for _, row in df.iterrows():
+        idx = int(row[key])
+        if idx in orientations:
+            raise ValueError(f"orientation CSV {orientation_path}: point {idx} appears twice")
+        orientations[idx] = np.array([row[c] for c in rcols], dtype=float).reshape(3, 3)
+    return orientations
+
+
+def _apply_fixed_orientation(trans, orientations, pos):
+    """Rotate every conformer of a translated instance by orientations[pos], about its COM."""
+    if orientations is None:
+        return trans
+    if pos not in orientations:
+        raise KeyError(f"fixed orientation: no row for circle {pos} in the orientation CSV "
+                       f"(has {sorted(orientations)})")
+    R = orientations[pos]
+    return {cn: geometry_utils.rotate_molecule_around_com(cd, R)
+            for cn, cd in trans.items()}
+
+
+def translate_conformers_to_positions(monomer_data, experimental_positions, circles,
+                                      orientations=None):
     """
     Translate conformers to experimental positions.
+
+    orientations : {circle_index: 3x3} or None.  When given, each instance is
+        rotated to its fixed pose after the translation (every circle used must
+        have a row).  None leaves the QUEST path unchanged.
     
     Returns:
         tuple: (translated_conformers, carbon_vectors)
@@ -157,6 +198,7 @@ def translate_conformers_to_positions(monomer_data, experimental_positions, circ
                 trans = monomer_building.translate_to_experimental_com(
                     mol_data, circles[pos]
                 )
+                trans = _apply_fixed_orientation(trans, orientations, pos)
                 translated_conformers[sugar][pos] = trans
                 carbon_vectors[sugar][pos] = monomer_building.construct_com_to_carbon_vectors(trans)
                 print(f"  ✓ {sugar} at circle {pos}")
@@ -165,6 +207,7 @@ def translate_conformers_to_positions(monomer_data, experimental_positions, circ
             trans = monomer_building.translate_to_experimental_com(
                 mol_data, circles[positions]
             )
+            trans = _apply_fixed_orientation(trans, orientations, positions)
             translated_conformers[sugar] = trans
             carbon_vectors[sugar] = monomer_building.construct_com_to_carbon_vectors(trans)
             print(f"  ✓ {sugar} at circle {positions}")
@@ -341,9 +384,15 @@ def chain_coordinates(chain_dict, mol_order):
 
 
 def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, seed=None,
-                       joint_rotation=True, max_gap=6.0, return_report=False):
+                       joint_rotation=True, max_gap=6.0, return_report=False,
+                       use_fixed_orientation=False):
     """
     Align molecules and create glycosidic bonds.
+
+    use_fixed_orientation : bool
+        Skip the QUEST / face alignment and the joint rotation: the molecules
+        keep the poses applied at translation (GUI orientation CSV) and only
+        the glycosidic bonds are created.  config['direction'] is then optional.
 
     face_state : dict or None
         {mol_name: +1 or -1}, the face each ring must present upward
@@ -373,29 +422,37 @@ def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, 
     for mol, pos in config['experimental_positions'].items():
         print(f"  {mol}: {pos}")
     
-    print(f"\ndirection (raw):")
-    for d in config['direction']:
-        print(f"  {d}")
-    
     linkage_definitions = [tuple(link) for link in config['glycosidic_bonds']]
-    rotation_definitions = [tuple(link) for link in config['direction']]
-    orientation_constraints = config.get('orientation_constraints', False)
 
-    print(f"\nrotation_definitions (after tuple conversion):")
-    for r in rotation_definitions:
-        print(f"  {r}")
-    
-    print(f"\nAligning molecules (iterations: {iterations})...")
-    chain_dict, sorted_linkages = building_chain.align_and_position_molecules(
-        molecule_data_dict, 
-        rotation_definitions,
-        root_mol=config['root_mol'],
-        iterations=iterations,
-        orientation_constraints=None,
-        face_state=face_state,
-        seed=seed
-    )
-    
+    if use_fixed_orientation:
+        print("\nFIXED ORIENTATION: skipping QUEST alignment and joint rotation; "
+              "using the GUI poses as they are.")
+        chain_dict = molecule_data_dict
+        sorted_linkages = linkage_definitions
+        joint_rotation = False
+    else:
+        print(f"\ndirection (raw):")
+        for d in config['direction']:
+            print(f"  {d}")
+
+        rotation_definitions = [tuple(link) for link in config['direction']]
+        orientation_constraints = config.get('orientation_constraints', False)
+
+        print(f"\nrotation_definitions (after tuple conversion):")
+        for r in rotation_definitions:
+            print(f"  {r}")
+
+        print(f"\nAligning molecules (iterations: {iterations})...")
+        chain_dict, sorted_linkages = building_chain.align_and_position_molecules(
+            molecule_data_dict,
+            rotation_definitions,
+            root_mol=config['root_mol'],
+            iterations=iterations,
+            orientation_constraints=None,
+            face_state=face_state,
+            seed=seed
+        )
+
     report = None
     if face_state is not None and joint_rotation:
         from src.rotation_optimization.rotation.joint_rotation import joint_rigid_rotation

@@ -6,6 +6,9 @@ from contextlib import contextmanager
 import pipeline as lpf
 from rdkit.Geometry import rdGeometry
 import numpy as np
+import pandas as pd
+from rdkit import Chem as _RDChem
+from rdkit.Chem import AllChem as _RDAllChem
 
 
 # ============================================================================
@@ -209,6 +212,23 @@ def parse_arguments():
         default=1.0,
         help="Rigid REFINE: ceiling height above the thickest rigid sugar (Angstrom, default: 1.0)"
     )
+    parser.add_argument(
+        "--gravity",
+        type=float,
+        default=None,
+        help="Rigid REFINE: strength of the pull towards the surface (default: "
+             "constants.DEFAULT_GRAVITY, 2.0 unless the DEFAULT_GRAVITY environment "
+             "variable is set)"
+    )
+    parser.add_argument(
+        "--compression_steps",
+        type=int,
+        default=None,
+        help="Rigid REFINE: number of increments over which the slab and ceiling press "
+             "the structure (default: slab_step 0.05 A, about 100 for the usual heights; "
+             "the DEFAULT_COMPRESSION_STEPS environment variable is used when set). "
+             "More steps give a softer landing."
+    )
     args = parser.parse_args()
     return args
 
@@ -217,6 +237,7 @@ BUILD_OPTION_DEFAULTS = {
     'faces': 'enumerate', 'seed': 0, 'duplicate_rmsd': 0.25, 'no_screen': False,
     'no_joint_rotation': False, 'max_gap': 6.0, 'pool_factor': 4, 'refine': 'rigid',
     'r0_xy': 0.5, 'k_xy': 50.0, 'ceiling_margin': 1.0,
+    'gravity': None, 'compression_steps': None,
 }
 
 
@@ -244,7 +265,11 @@ def apply_build_options(args, config, argv=None):
             continue
         if key in opts:
             val = opts[key]
-            if isinstance(dflt, bool):
+            if key == 'gravity':
+                val = None if val is None else float(val)
+            elif key == 'compression_steps':
+                val = None if val is None else int(val)
+            elif isinstance(dflt, bool):
                 val = bool(val)
             elif isinstance(dflt, float):
                 val = float(val)
@@ -289,6 +314,37 @@ def main():
     base_name = os.path.splitext(os.path.basename(config['sxm_file']))[0]
     circles, brightness = lpf.load_circle_data(config['circle_input_path'])
 
+    # Fixed orientation (GUI): the poses come from a CSV instead of QUEST alignment
+    cfg_dir = os.path.dirname(os.path.abspath(args.input_file))
+
+    def _resolve(path):
+        if not path:
+            return None
+        return path if os.path.isabs(path) or os.path.exists(path) else os.path.join(cfg_dir, path)
+
+    use_fixed_orientation = bool(config.get('use_fixed_orientation', False))
+    orientations = None
+    orientation_csv_path = _resolve(config.get('orientation_csv_path'))
+    if orientation_csv_path:
+        orientations = lpf.load_orientations(orientation_csv_path)
+        print(f"\n✓ Loaded {len(orientations)} fixed orientations from {orientation_csv_path}")
+    if use_fixed_orientation and not orientations:
+        raise ValueError("use_fixed_orientation is set but orientation_csv_path is missing "
+                         "or has no rows")
+    if orientations and not use_fixed_orientation:
+        print("  ! orientation_csv_path given but use_fixed_orientation is false: "
+              "QUEST alignment is used and the CSV is ignored")
+        orientations = None
+    if use_fixed_orientation:
+        needed = set()
+        for pos in config.get('experimental_positions', {}).values():
+            needed.update(pos if isinstance(pos, list) else [pos])
+        absent = sorted(needed - set(orientations))
+        if absent:
+            raise KeyError(f"fixed orientation: circles {absent} have no row in the orientation "
+                           f"CSV (has {sorted(orientations)})")
+    monomer_data_path = _resolve(config.get('monomer_data_path'))
+
     stm_npz_path = config.get('stm_grid_path', None)
     if stm_npz_path is not None and os.path.exists(stm_npz_path):
         print(f"\n✓ Found STM grid: {stm_npz_path}")
@@ -320,15 +376,34 @@ def main():
 
     if sugars:
         with timer.section("Phase 1: Monomer Building (shared)", level=0):
-            with timer.section("  Conformer generation", level=1):
-                conformers = lpf.generate_conformers(sugars, num_conformers, max_keep)
-            with timer.section("  Conformer analysis", level=1):
-                lpf.analyze_conformers(conformers)
-            with timer.section("  Monomer data extraction", level=1):
-                monomer_data = lpf.extract_monomer_data(conformers)
+            if monomer_data_path:
+                # Exact per sugar geometry from the GUI export: conformer generation is skipped
+                with timer.section("  Load monomer data (skip regeneration)", level=1):
+                    with open(monomer_data_path, 'rb') as f:
+                        monomer_data = pickle.load(f)
+                    print(f"\n✓ Loaded monomer geometry for {len(monomer_data)} "
+                          f"monomer(s) from {monomer_data_path} (conformer generation skipped)")
+                    missing = [sg for sg in config['experimental_positions'] if sg not in monomer_data]
+                    if missing:
+                        raise KeyError(f"monomer_data_path {monomer_data_path} has no entry for "
+                                       f"{missing} (has {sorted(monomer_data)})")
+                    # collect_molecules needs an RDKit Mol per sugar type for the topology
+                    conformers = {}
+                    for sugar_name, smiles in sugars.items():
+                        template_mol = _RDChem.MolFromSmiles(smiles)
+                        _RDAllChem.EmbedMolecule(template_mol, randomSeed=42)
+                        conformers[sugar_name] = {'_template': {'molecule': template_mol}}
+            else:
+                with timer.section("  Conformer generation", level=1):
+                    conformers = lpf.generate_conformers(sugars, num_conformers, max_keep)
+                with timer.section("  Conformer analysis", level=1):
+                    lpf.analyze_conformers(conformers)
+                with timer.section("  Monomer data extraction", level=1):
+                    monomer_data = lpf.extract_monomer_data(conformers)
             with timer.section("  Translation to experimental positions", level=1):
                 translated_conformers, carbon_vectors = lpf.translate_conformers_to_positions(
-                    monomer_data, config['experimental_positions'], circles
+                    monomer_data, config['experimental_positions'], circles,
+                    orientations=orientations
                 )
             with timer.section("  Build molecule dict", level=1):
                 molecule_data_dict, mol_name_to_conformer = lpf.build_molecule_dict(
@@ -360,7 +435,11 @@ def main():
     assembled_coords = []          # (polymer_idx, label, coords) for duplicate checks
     state_log = []                 # (label, status, polymer_idx, worst_gap, reason)
     rigid_log = []                 # (polymer_idx, label, rigid REFINE report)
-    if sugars and args.faces == "enumerate":
+    if use_fixed_orientation and args.n_polymers > 1:
+        print(f"  Fixed orientation gives one structure; generating at most 1 polymers "
+              f"instead of {args.n_polymers}")
+        args.n_polymers = 1
+    if sugars and args.faces == "enumerate" and not use_fixed_orientation:
         face_mol_order, face_states, screening = lpf.plan_face_states(
             molecule_data_dict, config, args.n_polymers, seed=args.seed,
             pool_factor=args.pool_factor, screen=not args.no_screen)
@@ -433,7 +512,8 @@ def main():
                                 seed=args.seed * 1000 + len(state_log) + 1,
                                 joint_rotation=not args.no_joint_rotation,
                                 max_gap=args.max_gap,
-                                return_report=True
+                                return_report=True,
+                                use_fixed_orientation=use_fixed_orientation
                             )
                             if face_state is not None:
                                 label = lpf.building_chain.face_state_label(face_state, face_mol_order)
@@ -597,9 +677,21 @@ def main():
                         with timer.section(f"{tag}   Rigid body REFINE", level=3):
                             from src.rotation_optimization.rigid_refine import (
                                 refine_structure, RigidRefineConfig)
+                            rigid_kw = {}
+                            if args.gravity is not None:
+                                rigid_kw['gravity'] = args.gravity
+                            elif os.environ.get('DEFAULT_GRAVITY'):
+                                rigid_kw['gravity'] = float(os.environ['DEFAULT_GRAVITY'])
+                            if args.compression_steps is not None:
+                                rigid_kw['press_increments'] = args.compression_steps
+                            elif os.environ.get('DEFAULT_COMPRESSION_STEPS'):
+                                rigid_kw['press_increments'] = int(os.environ['DEFAULT_COMPRESSION_STEPS'])
+                            print(f"  REFINE press: gravity "
+                                  f"{rigid_kw.get('gravity', 'default 2.0')}, compression steps "
+                                  f"{rigid_kw.get('press_increments', 'default (slab_step 0.05 A)')}")
                             rigid_cfg = RigidRefineConfig(
                                 r0_xy=args.r0_xy, k_xy=args.k_xy,
-                                ceiling_margin=args.ceiling_margin)
+                                ceiling_margin=args.ceiling_margin, **rigid_kw)
                             optimized_mol, rigid_report = refine_structure(
                                 final_with_h, final_no_h, chain_dict,
                                 [tuple(link) for link in config.get('glycosidic_bonds', [])],

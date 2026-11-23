@@ -151,6 +151,11 @@ above z = 0.  When molecule_data_dict is supplied the force is spatially
 modulated by brightness; when an STM .npz grid is supplied it is further
 modulated by the normalised STM height."""
 
+DEFAULT_FREE_GRAVITY_SCALE = get_env_float('DEFAULT_FREE_GRAVITY_SCALE', 0.25)
+"""Rigid REFINE: gravity on atoms outside the sugar beads (lipid, peptide and
+their H) as a fraction of DEFAULT_GRAVITY.  Full gravity on flexible atoms
+outweighs MMFF and stretches their bonds."""
+
 # ============================================================================
 # Ring COM constraints
 # ============================================================================

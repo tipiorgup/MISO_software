@@ -101,11 +101,6 @@ class RigidRefineConfig:
     # point in x and y, stiff beyond; z free so the lipid can lie down.
     pin_radius: float = 0.15
     k_pin: float = 1000.0
-    # Gravity on atoms outside the sugar beads (lipid, peptide and their H),
-    # as a fraction of the bead gravity.  The beads are rigid, so full gravity
-    # only moves them; on flexible atoms it would outweigh MMFF and stretch
-    # their bonds (a lipid tail dragged 2 A down pulls the amide N off the sugar).
-    free_gravity_scale: float = constants.DEFAULT_FREE_GRAVITY_SCALE
     k_phi: float = 0.02                    # kcal/mol/deg^2 outside the window; 0 disables
     phi_window: float = 25.0
     # Bridging O to hydroxyl site springs (kcal/mol/A^2 per site); 0 disables.
@@ -229,8 +224,6 @@ class RigidRefine:
         if cfg.use_brightness:
             for b in beadset.beads:
                 self.weights[b.atoms] = max(1.0, b.brightness + 1.0)
-        if beadset.free_atoms:
-            self.weights[np.array(beadset.free_atoms, dtype=int)] = cfg.free_gravity_scale
 
         props = AllChem.MMFFGetMoleculeProperties(mol)
         if props is None:

@@ -335,6 +335,12 @@ def main():
                     translated_conformers, config['experimental_positions'],
                     conformers_selection, brightness
                 )
+            with timer.section("  User defined orientations", level=1):
+                # use_fixed_orientation + orientation_csv_path in the yaml: the
+                # listed sugars take the user's rotation instead of QUEST.
+                lpf.apply_defined_orientations(
+                    config, molecule_data_dict, translated_conformers,
+                    base_dir=os.path.dirname(os.path.abspath(args.input_file)))
             with timer.section("  Pickle molecule data", level=1):
                 output_file = f'{base_name}_molecule_data.pkl'
                 with open(output_file, 'wb') as f:

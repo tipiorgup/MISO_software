@@ -369,9 +369,16 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
     chain_dict = {root_mol: molecule_data_dict[root_mol].copy()}
     chain_list = [chain_dict[root_mol]]
 
+    # A sugar whose orientation the user defined (orientation CSV) keeps it:
+    # no QUEST, no face rotation.
+    root_fixed = bool(molecule_data_dict[root_mol].get('fixed_orientation'))
+    if root_fixed:
+        print(f"\nRoot {root_mol}: user defined orientation kept (face "
+              f"{face_sign(chain_dict[root_mol]):+d}), no QUEST")
+
     # Apply orientation constraint to root molecule if specified
     root_orientation = orientation_constraints.get(root_mol, None)
-    if root_orientation:
+    if root_orientation and not root_fixed:
         print(f"\nApplying orientation constraint to root molecule ({root_mol}): {root_orientation}")
         
         # Find rotation that satisfies orientation
@@ -395,7 +402,7 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
             print(f" (target: 0.0)")
 
     # Face state for the root.
-    if face_state is not None and face_state.get(root_mol) in (1, -1):
+    if face_state is not None and face_state.get(root_mol) in (1, -1) and not root_fixed:
         want = face_state[root_mol]
         oriented = None
         if not root_orientation:
@@ -506,7 +513,24 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
         best_mol = None
         distance = float('inf')
         try:
-            if target_orientation and len(available_linkages) > 1:
+            if template.get('fixed_orientation'):
+                # User defined orientation (orientation CSV): keep it, no QUEST.
+                best_mol = template.copy()
+                info0 = available_linkages[0]
+                c_d = np.asarray(best_mol['absolute_coordinates'][
+                    best_mol['carbon_map'][info0['donor_carbon']]], dtype=float)
+                if info0['target_carbon']:
+                    tgt = info0['target']
+                    c_a = np.asarray(tgt['absolute_coordinates'][
+                        tgt['carbon_map'][info0['target_carbon']]], dtype=float)
+                else:
+                    c_a = np.asarray(info0['target'], dtype=float)
+                distance = float(np.linalg.norm(c_d - c_a))
+                params = {'method': 'user_defined', 'variant': 'orientation_csv',
+                          'filters_passed': None}
+                print(f"  User defined orientation kept (face {face_sign(best_mol):+d}), no QUEST")
+
+            elif target_orientation and len(available_linkages) > 1:
                 # Multi-bond with orientation constraint
                 print(f"  Using 1D Z-axis rotation (optimizing {len(available_linkages)} bonds)")
                 primary = available_linkages[0]

@@ -304,6 +304,156 @@ def orientation_constraints_from_config(config):
     return dict(oc)
 
 
+ORIENTATION_CSV_COLUMNS = ['Point', 'Instance', 'Type', 'Conformer',
+                           'quat_x', 'quat_y', 'quat_z', 'quat_w',
+                           'R00', 'R01', 'R02', 'R10', 'R11', 'R12', 'R20', 'R21', 'R22']
+
+
+def _truthy(value):
+    if isinstance(value, str):
+        return value.strip().lower() in ('1', 'true', 'yes', 'on')
+    return bool(value)
+
+
+def _point_to_molecule(experimental_positions):
+    """circle index -> (molecule key in molecule_data_dict, sugar type)."""
+    out = {}
+    for sugar, positions in experimental_positions.items():
+        if isinstance(positions, list):
+            for pos in positions:
+                out[int(pos)] = (f"{sugar}_{pos}", sugar)
+        else:
+            out[int(positions)] = (sugar, sugar)
+    return out
+
+
+def apply_defined_orientations(config, molecule_data_dict, translated_conformers,
+                               base_dir=None):
+    """
+    User defined orientations: with ``use_fixed_orientation: true`` and an
+    ``orientation_csv_path`` in the yaml, every sugar listed in the CSV takes
+    that rotation instead of a QUEST search.
+
+    The CSV (written by the GUI's _export_miso_inputs) has one row per placed
+    subunit: Point (the circle index used in experimental_positions), Instance,
+    Type ('sugar' or 'aa'), Conformer, quat_x..quat_w and the row major 3x3
+    rotation R00..R22.  For each sugar row:
+
+    1. the named conformer is used when it exists in this run;
+    2. the template is rotated about its COM by R (absolute = COM + R @ rel),
+       R taken from the matrix; the quaternion is only checked against it;
+    3. the molecule is marked fixed_orientation: the builder skips QUEST, its
+       face is not enumerated, the joint rotation does not rotate it.  The
+       rigid REFINE still rotates it as a rigid body to relax the bonds.
+
+    R must be a proper rotation (det +1): a reflection would turn the sugar
+    into its enantiomer, so it is refused.  'aa' rows are not used here.
+
+    Modifies molecule_data_dict in place.  Returns {molecule key: info} for
+    the sugars that were set, or {} when the feature is off.
+    """
+    import pandas as pd
+    from scipy.spatial.transform import Rotation as _Rot
+    from src.rotation_optimization.geometry.geometry_utils import rotate_molecule_around_com
+    from src.rotation_optimization.rotation.rotation_optimization import face_sign
+
+    use = _truthy(config.get('use_fixed_orientation', False))
+    path = config.get('orientation_csv_path')
+    if not use:
+        if path:
+            print(f"\n  orientation_csv_path given but use_fixed_orientation is off: "
+                  f"QUEST orients every sugar")
+        return {}
+    if not path:
+        raise ValueError("use_fixed_orientation is true but orientation_csv_path is not set")
+    if not os.path.isabs(path) and not os.path.exists(path) and base_dir:
+        cand = os.path.join(base_dir, path)
+        if os.path.exists(cand):
+            path = cand
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"orientation_csv_path not found: {path}")
+
+    df = pd.read_csv(path)
+    missing = [c for c in ORIENTATION_CSV_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"orientation CSV {path} lacks columns: {', '.join(missing)}")
+
+    print("\n" + "=" * 70)
+    print("USER DEFINED ORIENTATIONS (no QUEST for these sugars)")
+    print("=" * 70)
+    print(f"  {path}")
+    point_map = _point_to_molecule(config['experimental_positions'])
+    applied = {}
+    for _, row in df.iterrows():
+        kind = str(row['Type']).strip().lower()
+        point = int(row['Point'])
+        if kind != 'sugar':
+            print(f"  Point {point} ({row['Instance']}): type {kind}, not used")
+            continue
+        if point not in point_map:
+            print(f"  ! Point {point} ({row['Instance']}): not in experimental_positions, skipped")
+            continue
+        key, sugar = point_map[point]
+        if key not in molecule_data_dict:
+            print(f"  ! Point {point}: molecule {key} not built, skipped")
+            continue
+        if str(row['Instance']).strip() != key:
+            print(f"  ! Point {point}: CSV instance {row['Instance']} is molecule {key} here "
+                  f"(matched by point)")
+
+        Rm = np.array([[row['R00'], row['R01'], row['R02']],
+                       [row['R10'], row['R11'], row['R12']],
+                       [row['R20'], row['R21'], row['R22']]], dtype=float)
+        orth = float(np.abs(Rm @ Rm.T - np.eye(3)).max())
+        det = float(np.linalg.det(Rm))
+        if orth > 1e-3 or abs(det - 1.0) > 1e-3:
+            raise ValueError(f"orientation CSV point {point} ({key}): R is not a proper rotation "
+                             f"(det {det:+.4f}, orthonormality error {orth:.1e}); a reflection "
+                             f"would turn the sugar into its enantiomer")
+        q = np.array([row['quat_x'], row['quat_y'], row['quat_z'], row['quat_w']], dtype=float)
+        q_note = ''
+        if np.linalg.norm(q) > 1e-9:
+            Rq = _Rot.from_quat(q).as_matrix()
+            if np.abs(Rq - Rm).max() > 1e-3:
+                q_note = (' (quaternion is the transpose of R)' if np.abs(Rq.T - Rm).max() < 1e-3
+                          else ' (quaternion differs from R)')
+                q_note = '  ! ' + q_note.strip(' ()') + '; R used'
+
+        # conformer chosen by the user, when this run has it
+        confs = translated_conformers.get(sugar, {})
+        if isinstance(config['experimental_positions'][sugar], list):
+            confs = confs.get(point, {})
+        conf_name = str(row['Conformer']).strip()
+        md = molecule_data_dict[key]
+        conf_note = ''
+        if conf_name in confs:
+            brightness = md.get('brightness')
+            md = dict(confs[conf_name])
+            if brightness is not None:
+                md['brightness'] = brightness
+        else:
+            conf_note = (f"  ! conformer {conf_name} not generated in this run, "
+                         f"using the selected one")
+        if 'quaternion' not in md:
+            md['quaternion'] = [0.0, 0.0, 0.0, 1.0]
+        md = rotate_molecule_around_com(md, Rm)
+        md['fixed_orientation'] = True
+        md['user_rotation'] = Rm.tolist()
+        molecule_data_dict[key] = md
+        f = face_sign(md)
+        applied[key] = {'point': point, 'conformer': conf_name if not conf_note else None,
+                        'face': f}
+        print(f"  {key} (point {point}): rotation set, face {f:+d}"
+              f"{', conformer ' + conf_name if not conf_note else ''}{q_note}{conf_note}")
+    print(f"  {len(applied)} sugars with a user defined orientation; the others use QUEST")
+    return applied
+
+
+def fixed_orientation_molecules(molecule_data_dict):
+    """Names of molecules whose orientation the user defined."""
+    return {m for m, md in molecule_data_dict.items() if md.get('fixed_orientation')}
+
+
 def _glycosidic_linkages(config):
     """Normalised glycosidic linkages (falls back to 'direction')."""
     links = config.get('glycosidic_bonds') or config['direction']
@@ -345,12 +495,27 @@ def plan_face_states(molecule_data_dict, config, n_polymers, seed=0, pool_factor
     if screen:
         screening = screen_faces(molecule_data_dict, _glycosidic_linkages(config), seed=seed)
         allowed = {m: screening[m]['valid'] for m in mol_order if m in screening}
+    # A user defined orientation fixes the face: it is not enumerated.
+    from src.rotation_optimization.rotation.rotation_optimization import face_sign
+    fixed_face = {}
+    for m in fixed_orientation_molecules(molecule_data_dict):
+        if m in faceable:
+            fixed_face[m] = face_sign(molecule_data_dict[m])
+    if fixed_face:
+        allowed = dict(allowed or {})
+        for m, f in fixed_face.items():
+            if f in (1, -1):
+                allowed[m] = [f]
+        faceable = [m for m in faceable if fixed_face.get(m, 1) != 0]
     n_pool = max(n_polymers, pool_factor * n_polymers)
     states = building_chain.generate_face_states(
         mol_order, n_pool, seed=seed, faceable=faceable, allowed=allowed)
     for st in states:                      # 0 = no face required
         for m, o in orientation.items():
             if o == 'perpendicular' and m in st:
+                st[m] = 0
+        for m, f in fixed_face.items():
+            if f == 0 and m in st:          # user rotation puts the ring edge on
                 st[m] = 0
     return mol_order, states, screening
 
@@ -425,7 +590,8 @@ def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, 
         from src.rotation_optimization.rotation.joint_rotation import joint_rigid_rotation
         chain_dict, report = joint_rigid_rotation(
             chain_dict, _glycosidic_linkages(config), face_state, max_gap=max_gap,
-            orientation=orientation_constraints)
+            orientation=orientation_constraints,
+            fixed=fixed_orientation_molecules(molecule_data_dict))
 
     print("\nCreating glycosidic bonds...")
     bonds_glyco = building_chain.create_glycosidic_bonds_in_chain(

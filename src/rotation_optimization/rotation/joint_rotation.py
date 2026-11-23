@@ -71,7 +71,7 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                          face_margin=0.3, clash_limit=2.9, bonded_clash_limit=2.5,
                          max_iter=4000, tol=1e-7, max_step=0.1,
                          max_gap=6.0, min_gap=2.1, orientation=None, orient_tol_deg=15.0,
-                         k_orient=None, verbose=True):
+                         k_orient=None, fixed=None, verbose=True):
     """
     Rotate every sugar in chain_dict about its COM to close the linkages.
 
@@ -107,6 +107,8 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                  and the sugar has no face.  Held with k_orient (default
                  k_face).  Reported in report['orientations'], not a reason
                  to reject.
+    fixed      : names of sugars that keep their orientation (user defined
+                 rotations from the orientation CSV); they do not rotate here.
 
     Returns
     -------
@@ -262,13 +264,18 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                    for k in range(len(names))]
         return e, torques, pos
 
+    fixed = set(fixed or ())
+    pinned = [n in fixed for n in names]
     rots = [np.eye(3) for _ in names]
     e, torques, pos = evaluate(rots)
     e_start = e
     alpha, it = 0.05, 0
     for it in range(1, max_iter + 1):
         steps = []
-        for t in torques:
+        for k_, t in enumerate(torques):
+            if pinned[k_]:
+                steps.append(np.zeros(3))
+                continue
             s = -alpha * t
             n_s = np.linalg.norm(s)
             if n_s > max_step:

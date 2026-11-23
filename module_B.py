@@ -280,6 +280,9 @@ def main():
     args = parse_arguments()
     config = lpf.load_config(args.input_file)
     args = apply_build_options(args, config)
+    if config.get('orientation_constraints'):
+        print("  ! orientation_constraints (flat / perpendicular) is no longer supported and is "
+              "ignored; set orientations with use_fixed_orientation + orientation_csv_path")
 
     # Extract configuration parameters
     sugars = config.get('sugars', {})
@@ -609,8 +612,7 @@ def main():
                             optimized_mol, rigid_report = refine_structure(
                                 final_with_h, final_no_h, chain_dict,
                                 [tuple(link) for link in config.get('glycosidic_bonds', [])],
-                                fixed_atoms=fixed_atoms, config=rigid_cfg,
-                                orientation=lpf.orientation_constraints_from_config(config))
+                                fixed_atoms=fixed_atoms, config=rigid_cfg)
                             success = (rigid_report['max_rigid_rmsd'] < 1e-6
                                        and rigid_report['faces_kept'])
                             rigid_log.append((polymer_idx, face_label, rigid_report))

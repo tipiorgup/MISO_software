@@ -7,12 +7,8 @@ from ..rotation.rotation_optimization import (
     find_rotation_with_face,
     face_sign,
     flip_molecule_coordinates,
-    find_rotation_1D_Z_AXIS,
     find_rotation_QUEST_VARIANTS_TOP_N,
     find_rotation_for_phosphate_linkage,
-    orient_root_molecule,
-    calculate_surface_orientation_score,
-    get_orientation_dot_product,
     calculate_average_bond_distance,
 )
 from .bonds_creation import (
@@ -37,7 +33,7 @@ VDW_RADII = {
 }
 
 def align_and_position_molecules(molecule_data_dict, linkage_definitions,
-                                orientation_constraints=None, root_mol='GlcN_1', iterations=500,
+                                root_mol='GlcN_1', iterations=500,
                                 face_state=None, seed=None):
     """
     Align and position all molecules based on linkage definitions.
@@ -50,12 +46,6 @@ def align_and_position_molecules(molecule_data_dict, linkage_definitions,
         List of linkage definitions. Accepts two formats:
         - Short format: [donor, donor_C, acceptor, acceptor_C]
         - Full format: [donor, donor_C, acceptor, acceptor_C, anomeric, name]
-    orientation_constraints : dict or None
-        Dictionary mapping molecule names to surface orientations:
-        {'GlcNAc': 'flat', 'Sia': 'perpendicular'}
-        - 'flat': ring lies flat on XY plane (n_ring · z ≈ 1)
-        - 'perpendicular': ring stands up from XY plane (n_ring · z ≈ 0)
-        Molecules not listed have no orientation constraint.
     root_mol : str
         Name of root molecule
     iterations : int
@@ -77,24 +67,9 @@ def align_and_position_molecules(molecule_data_dict, linkage_definitions,
 
     linkage_definitions = normalize_linkage_definitions(linkage_definitions)
 
-    # ========================================================================
-    # PARSE ORIENTATION CONSTRAINTS
-    # ========================================================================
-    if orientation_constraints is None:
-        orientation_constraints = {}
-
-    print("\nOrientation constraints (surface = XY plane, Z = up):")
-    if orientation_constraints:
-        for mol, orientation in orientation_constraints.items():
-            if orientation not in ['flat', 'perpendicular']:
-                raise ValueError(f"Invalid orientation '{orientation}' for {mol}. Use 'flat' or 'perpendicular'")
-            print(f"  {mol}: {orientation}")
-    else:
-        print("  None specified (all molecules can orient freely)")
-
     root_mol = resolve_root_molecule(linkage_definitions, root_mol, molecule_data_dict)
     sorted_linkages = topological_sort_linkages(linkage_definitions, root_mol)
-    return _position_molecules(molecule_data_dict, sorted_linkages, orientation_constraints,
+    return _position_molecules(molecule_data_dict, sorted_linkages,
                                root_mol, iterations, face_state, seed)
 
 
@@ -246,8 +221,8 @@ def chain_molecule_order(linkage_definitions, root_mol, molecule_data_dict):
 
 def face_state_label(face_state, mol_order):
     """'01'-style label for a face state, in *mol_order*: '0' face +1 up,
-    '1' face -1 up, 'p' no face (a perpendicular sugar)."""
-    return ''.join({1: '0', -1: '1', 0: 'p'}.get(face_state.get(m, 1), '0') for m in mol_order)
+    '1' face -1 up, 'x' no face (a user rotation that puts the ring edge on)."""
+    return ''.join({1: '0', -1: '1', 0: 'x'}.get(face_state.get(m, 1), '0') for m in mol_order)
 
 
 def generate_face_states(mol_order, n_states, seed=0, faceable=None, allowed=None):
@@ -344,7 +319,7 @@ def _orient_root_for_face(root_data, root_mol, sorted_linkages, molecule_data_di
     return mol
 
 
-def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constraints,
+def _position_molecules(molecule_data_dict, sorted_linkages,
                         root_mol, iterations, face_state=None, seed=None):
     """Body of align_and_position_molecules after linkage preparation."""
     # ========================================================================
@@ -376,44 +351,17 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
         print(f"\nRoot {root_mol}: user defined orientation kept (face "
               f"{face_sign(chain_dict[root_mol]):+d}), no QUEST")
 
-    # Apply orientation constraint to root molecule if specified
-    root_orientation = orientation_constraints.get(root_mol, None)
-    if root_orientation and not root_fixed:
-        print(f"\nApplying orientation constraint to root molecule ({root_mol}): {root_orientation}")
-        
-        # Find rotation that satisfies orientation
-        best_mol = orient_root_molecule(
-            molecule_data_dict[root_mol],
-            root_orientation,
-            n_samples=iterations
-        )
-        
-        chain_dict[root_mol] = best_mol
-        chain_list[0] = best_mol
-        
-        # Report achievement
-        orientation_score = calculate_surface_orientation_score(best_mol, root_orientation)
-        dot_z = get_orientation_dot_product(best_mol)
-        print(f"  Orientation score: {orientation_score:.4f} (0=perfect)")
-        print(f"    n_ring · z = {dot_z:.4f}", end="")
-        if root_orientation == 'flat':
-            print(f" (target: ±1.0)")
-        else:
-            print(f" (target: 0.0)")
-
     # Face state for the root.
     if face_state is not None and face_state.get(root_mol) in (1, -1) and not root_fixed:
         want = face_state[root_mol]
-        oriented = None
-        if not root_orientation:
-            oriented = _orient_root_for_face(chain_dict[root_mol], root_mol, bond_links,
-                                             molecule_data_dict, want, iterations, seed)
+        oriented = _orient_root_for_face(chain_dict[root_mol], root_mol, bond_links,
+                                         molecule_data_dict, want, iterations, seed)
         if oriented is not None:
             chain_dict[root_mol] = oriented
             print(f"\nRoot {root_mol}: rotated about its COM to face {want:+d}, "
                   f"linkage carbons toward their partners")
         else:
-            # orientation constrained root, or no partner to aim at: just turn it over
+            # no partner to aim at: just turn it over
             have = face_sign(chain_dict[root_mol])
             if have != 0 and have != want:
                 com_root = chain_dict[root_mol]['COM']
@@ -503,11 +451,6 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
         
         template = molecule_data_dict[donor_mol]
         fixed_com = np.array(template['COM'])
-        target_orientation = orientation_constraints.get(donor_mol, None)
-        
-        if target_orientation:
-            print(f"  Surface orientation: {target_orientation}")
-        
         # Choose optimization method — always fall back to experimental position if
         # the rotation optimizer raises so the molecule is never absent from chain_dict.
         best_mol = None
@@ -529,37 +472,6 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
                 params = {'method': 'user_defined', 'variant': 'orientation_csv',
                           'filters_passed': None}
                 print(f"  User defined orientation kept (face {face_sign(best_mol):+d}), no QUEST")
-
-            elif target_orientation and len(available_linkages) > 1:
-                # Multi-bond with orientation constraint
-                print(f"  Using 1D Z-axis rotation (optimizing {len(available_linkages)} bonds)")
-                primary = available_linkages[0]
-                additional = available_linkages[1:]
-                additional_bonds = [{'donor_carbon': a['donor_carbon'],
-                                     'target': a['target'],
-                                     'target_carbon': a['target_carbon']}
-                                    for a in additional]
-                best_mol, distance, params = find_rotation_1D_Z_AXIS(
-                    template, primary['donor_carbon'],
-                    primary['target'], primary['target_carbon'],
-                    chain_list, fixed_com,
-                    target_orientation=target_orientation,
-                    n_samples=iterations,
-                    additional_bonds=additional_bonds
-                )
-
-            elif target_orientation:
-                # Single bond with orientation constraint
-                print(f"  Using 1D Z-axis rotation (360° search)")
-                link_info = available_linkages[0]
-                best_mol, distance, params = find_rotation_1D_Z_AXIS(
-                    template, link_info['donor_carbon'],
-                    link_info['target'], link_info['target_carbon'],
-                    chain_list, fixed_com,
-                    target_orientation=target_orientation,
-                    n_samples=iterations,
-                    existing_linkages=bond_links, future_bonds_to_this_mol=future_bonds_to_this_mol
-                )
 
             elif face_state is not None and face_state.get(donor_mol) in (1, -1):
                 # No orientation constraint, face required by the face state
@@ -621,19 +533,6 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
         chain_list.append(best_mol)
         processed_molecules.add(donor_mol)
         
-        # Report final orientation if constrained
-        if target_orientation:
-            final_score = calculate_surface_orientation_score(best_mol, target_orientation)
-            dot_z = get_orientation_dot_product(best_mol)
-            
-            print(f"  Final orientation score: {final_score:.4f} (0=perfect)")
-            print(f"    n_ring · z = {dot_z:.4f}", end="")
-            
-            if target_orientation == 'flat':
-                print(f" (target: ±1.0)")
-            else:
-                print(f" (target: 0.0)")
-        
         print(f"  ✓ Positioned {donor_mol} (C-C distance: {distance:.4f} Å)")
     
     print(f"\n{'='*70}")
@@ -644,15 +543,12 @@ def _position_molecules(molecule_data_dict, sorted_linkages, orientation_constra
         raise ValueError(f"Molecules in the linkages were not positioned: {', '.join(absent)}. "
                          f"Check that root_mol connects to every sugar through the glycosidic bonds.")
     print(f"  Monomers positioned: {len(chain_dict)}")
-    if orientation_constraints:
-        print(f"  Orientation constraints: {len(orientation_constraints)}")
     print("="*70)
     
     return chain_dict, bond_links
 
 def align_and_position_molecules_TOP_N_POLYMERS(
         molecule_data_dict, linkage_definitions,
-        orientation_constraints=None, 
         root_mol='GlcN_1', 
         iterations=500,
         n_polymers=5,
@@ -670,8 +566,6 @@ def align_and_position_molecules_TOP_N_POLYMERS(
         Dictionary of molecule data
     linkage_definitions : list
         List of linkage definitions
-    orientation_constraints : dict or None
-        Dictionary mapping molecule names to surface orientations
     root_mol : str
         Name of root molecule
     iterations : int
@@ -723,21 +617,6 @@ def align_and_position_molecules_TOP_N_POLYMERS(
             raise ValueError(f"Invalid linkage format: {link}")
     
     linkage_definitions = normalized_linkages
-    
-    # ========================================================================
-    # PARSE ORIENTATION CONSTRAINTS
-    # ========================================================================
-    if orientation_constraints is None:
-        orientation_constraints = {}
-    
-    print("\nOrientation constraints:")
-    if orientation_constraints:
-        for mol, orientation in orientation_constraints.items():
-            if orientation not in ['flat', 'perpendicular']:
-                raise ValueError(f"Invalid orientation '{orientation}' for {mol}")
-            print(f"  {mol}: {orientation}")
-    else:
-        print("  None specified")
     
     # ========================================================================
     # ROOT DETECTION
@@ -797,22 +676,6 @@ def align_and_position_molecules_TOP_N_POLYMERS(
     
     # ROOT: Position and orient
     root_mol_data = molecule_data_dict[root_mol].copy()
-    root_orientation = orientation_constraints.get(root_mol, None)
-    
-    if root_orientation:
-        print(f"\nApplying orientation constraint to root ({root_mol}): {root_orientation}")
-        best_root = orient_root_molecule(
-            molecule_data_dict[root_mol],
-            root_orientation,
-            n_samples=iterations
-        )
-        root_mol_data = best_root
-        
-        orientation_score = calculate_surface_orientation_score(best_root, root_orientation)
-        dot_z = get_orientation_dot_product(best_root)
-        print(f"  Orientation score: {orientation_score:.4f}")
-        print(f"    n_ring · z = {dot_z:.4f}")
-    
     # Store root (only 1 solution)
     solutions_dict[root_mol] = [root_mol_data]
     processed_molecules = {root_mol}
@@ -883,11 +746,6 @@ def align_and_position_molecules_TOP_N_POLYMERS(
         
         template = molecule_data_dict[donor_mol]
         fixed_com = np.array(template['COM'])
-        target_orientation = orientation_constraints.get(donor_mol, None)
-        
-        if target_orientation:
-            print(f"  Surface orientation: {target_orientation}")
-        
         # Build bonds_to_optimize
         bonds_to_optimize = []
         current_best_chain = [solutions_dict[m][0] for m in mol_order[:-1]]  # All positioned so far
@@ -912,45 +770,24 @@ def align_and_position_molecules_TOP_N_POLYMERS(
         # OPTIMIZE WITH TOP N
         mol_solutions = None
         try:
-            if target_orientation:
-                print(f"  → Using 1D Z-axis optimizer (orientation constrained)")
-                print(f"  [INFO] 1D Z-axis TOP N not yet implemented, using single solution")
-                primary = available_linkages[0]
-                additional = [{'donor_carbon': a['donor_carbon'],
-                               'target': a['target'],
-                               'target_carbon': a['target_carbon']}
-                              for a in available_linkages[1:]]
-                best_mol, distance, params = find_rotation_1D_Z_AXIS(
-                    template, primary['donor_carbon'],
-                    primary['target'], primary['target_carbon'],
-                    current_best_chain, fixed_com,
-                    target_orientation=target_orientation,
-                    n_samples=iterations,
-                    additional_bonds=additional if additional else None,
-                    existing_linkages=sorted_linkages,
-                    future_bonds_to_this_mol=future_bonds_to_this_mol
-                )
-                mol_solutions = [best_mol]
-
+            print(f"  → Using 3D QUEST variants TOP N optimizer")
+            top_solutions, metadata = find_rotation_QUEST_VARIANTS_TOP_N(
+                template=template,
+                bonds_to_optimize=bonds_to_optimize,
+                existing_chain=current_best_chain,
+                existing_linkages=sorted_linkages,
+                fixed_com=fixed_com,
+                n_top=n_polymers,
+                n_quest_variants=n_quest_variants,
+                max_uniform_samples=iterations,
+                clash_factor=0.6
+            )
+            if not top_solutions:
+                print(f"  ✗ WARNING: No valid rotations found for {donor_mol}")
+                mol_solutions = [molecule_data_dict[donor_mol].copy()]
             else:
-                print(f"  → Using 3D QUEST variants TOP N optimizer")
-                top_solutions, metadata = find_rotation_QUEST_VARIANTS_TOP_N(
-                    template=template,
-                    bonds_to_optimize=bonds_to_optimize,
-                    existing_chain=current_best_chain,
-                    existing_linkages=sorted_linkages,
-                    fixed_com=fixed_com,
-                    n_top=n_polymers,
-                    n_quest_variants=n_quest_variants,
-                    max_uniform_samples=iterations,
-                    clash_factor=0.6
-                )
-                if not top_solutions:
-                    print(f"  ✗ WARNING: No valid rotations found for {donor_mol}")
-                    mol_solutions = [molecule_data_dict[donor_mol].copy()]
-                else:
-                    mol_solutions = [sol['mol'] for sol in top_solutions]
-                    print(f"  ✓ Found {len(mol_solutions)} valid solutions for {donor_mol}")
+                mol_solutions = [sol['mol'] for sol in top_solutions]
+                print(f"  ✓ Found {len(mol_solutions)} valid solutions for {donor_mol}")
 
         except Exception as e:
             print(f"  WARNING: Rotation optimization failed for {donor_mol}: {e}")

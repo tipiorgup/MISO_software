@@ -290,6 +290,68 @@ def extract_initial_ring_coms_from_monomers(molecule_data_dict, final_no_h, pyra
 # CHAIN BUILDING
 # ============================================================================
 
+def _resolve_input_path(path, base_dir=None):
+    """A path from the yaml: as given if it exists or is absolute, else next to the yaml."""
+    if not path:
+        return None
+    if os.path.isabs(path) or os.path.exists(path) or not base_dir:
+        return path
+    return os.path.join(base_dir, path)
+
+
+def load_monomer_data(monomer_data_path, sugars, experimental_positions, base_dir=None):
+    """
+    Load the monomer geometry exported by the GUI (``monomer_data_path`` in the
+    yaml) instead of generating conformers.
+
+    The pickle holds {sugar type: {conformer name: rigid monomer data}}, the
+    output of extract_monomer_data (relative_coordinates, atom_types,
+    carbon_map, oh_map, COM, quaternion, ...), with conformer names as in the
+    orientation CSV's Conformer column.
+
+    Returns (monomer_data, conformers).  conformers gives the exporter one
+    RDKit molecule per sugar type for the bond topology, built from the
+    SMILES (heavy atoms, as the generated conformers are); its atom count is
+    checked against the pickle so coordinates and topology line up.
+    """
+    import pickle
+    from rdkit.Chem import AllChem
+    path = _resolve_input_path(monomer_data_path, base_dir)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"monomer_data_path not found: {path}")
+    with open(path, 'rb') as fh:
+        monomer_data = pickle.load(fh)
+    if not isinstance(monomer_data, dict):
+        raise ValueError(f"monomer_data_path {path}: expected {{sugar type: {{conformer: data}}}}")
+    missing = [s for s in experimental_positions if s not in monomer_data]
+    if missing:
+        raise KeyError(f"monomer_data_path {path} has no entry for {missing} "
+                       f"(has {sorted(monomer_data)})")
+    conformers = {}
+    for sugar in experimental_positions:
+        confs = monomer_data[sugar]
+        if not isinstance(confs, dict) or not confs or \
+                not all(isinstance(v, dict) and 'relative_coordinates' in v for v in confs.values()):
+            raise ValueError(f"monomer_data_path {path}: entry {sugar!r} must map conformer names "
+                             f"to monomer data with relative_coordinates")
+        if sugar not in sugars:
+            raise KeyError(f"monomer_data_path: {sugar} has no SMILES under 'sugars' in the yaml")
+        mol = Chem.MolFromSmiles(sugars[sugar])
+        if mol is None:
+            raise ValueError(f"SMILES for {sugar} could not be parsed")
+        AllChem.EmbedMolecule(mol, randomSeed=42)
+        for name, data in confs.items():
+            n = len(data['relative_coordinates'])
+            if n != mol.GetNumAtoms():
+                raise ValueError(f"monomer_data_path: {sugar} conformer {name} has {n} atoms, "
+                                 f"the SMILES gives {mol.GetNumAtoms()}: not the same molecule")
+        conformers[sugar] = {'_topology': {'molecule': mol}}
+    print(f"\n  Loaded monomer geometry for {len(conformers)} sugar type(s) from {path} "
+          f"(conformer generation skipped): "
+          + ", ".join(f"{s} ({len(monomer_data[s])} conformers)" for s in conformers))
+    return monomer_data, conformers
+
+
 ORIENTATION_CSV_COLUMNS = ['Point', 'Instance', 'Type', 'Conformer',
                            'quat_x', 'quat_y', 'quat_z', 'quat_w',
                            'R00', 'R01', 'R02', 'R10', 'R11', 'R12', 'R20', 'R21', 'R22']
@@ -344,7 +406,7 @@ def apply_defined_orientations(config, molecule_data_dict, translated_conformers
     from src.rotation_optimization.rotation.rotation_optimization import face_sign
 
     use = _truthy(config.get('use_fixed_orientation', False))
-    path = config.get('orientation_csv_path')
+    path = _resolve_input_path(config.get('orientation_csv_path'), base_dir)
     if not use:
         if path:
             print(f"\n  orientation_csv_path given but use_fixed_orientation is off: "
@@ -352,10 +414,6 @@ def apply_defined_orientations(config, molecule_data_dict, translated_conformers
         return {}
     if not path:
         raise ValueError("use_fixed_orientation is true but orientation_csv_path is not set")
-    if not os.path.isabs(path) and not os.path.exists(path) and base_dir:
-        cand = os.path.join(base_dir, path)
-        if os.path.exists(cand):
-            path = cand
     if not os.path.exists(path):
         raise FileNotFoundError(f"orientation_csv_path not found: {path}")
 

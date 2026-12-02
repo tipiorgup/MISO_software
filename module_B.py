@@ -4,6 +4,7 @@ import argparse
 import pickle
 from contextlib import contextmanager
 import pipeline as lpf
+from src.direction_targets import resolve_direction_targets
 from rdkit.Geometry import rdGeometry
 import numpy as np
 
@@ -311,6 +312,11 @@ def main():
     conformers_selection = config.get('conformer_selection', {}).get('strategy', 'lowest_energy')
     base_name = os.path.splitext(os.path.basename(config['sxm_file']))[0]
     circles, brightness = lpf.load_circle_data(config['circle_input_path'])
+    # [n] in a direction entry is row n of the coordinates CSV: look it up once
+    # here so every later step (assembly, face screening, joint rotation) gets
+    # the point itself.
+    if config.get('direction'):
+        config['direction'] = resolve_direction_targets(config['direction'], circles)
 
     stm_npz_path = config.get('stm_grid_path', None)
     if stm_npz_path is not None and os.path.exists(stm_npz_path):

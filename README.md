@@ -217,6 +217,10 @@ root_mol: 'Glc_1'                         # fixed anchor monomer
 
 direction:
   - ['Glc_0', 'C1', 'Glc_1', 'C4']       # alignment directive (4-element short form)
+  # A carbon can also be aimed at a point instead of a sugar:
+  #   ['Glc_1', 'C1', [12]]          row 12 of the coordinates CSV (from 0)
+  #   ['Glc_1', 'C1', [x, y, z]]     an explicit point in Angstrom
+  # A CSV row is read as [X (Angstrom), Y (Angstrom), Height].
 
 glycosidic_bonds:
   - ['Glc_0', 'C1', 'Glc_1', 'C4', 'beta', 'Glc-Glc beta(1-4)']

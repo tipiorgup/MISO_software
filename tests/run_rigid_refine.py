@@ -23,6 +23,7 @@ import pipeline as lpf                                        # noqa: E402
 from rdkit import Chem                                         # noqa: E402
 from src.rotation_optimization.rigid_refine import (           # noqa: E402
     refine_structure, RigidRefineConfig)
+from src.direction_targets import resolve_direction_targets   # noqa: E402
 
 
 def main():
@@ -47,6 +48,8 @@ def main():
     strategy = config.get('conformer_selection', {}).get('strategy', 'lowest_energy')
     base = os.path.splitext(os.path.basename(config['sxm_file']))[0]
     circles, brightness = lpf.load_circle_data(config['circle_input_path'])
+    if config.get('direction'):
+        config['direction'] = resolve_direction_targets(config['direction'], circles)
 
     conformers = lpf.generate_conformers(sugars, cp.get('num_conformers', 20), cp.get('max_keep', 3))
     monomer_data = lpf.extract_monomer_data(conformers)

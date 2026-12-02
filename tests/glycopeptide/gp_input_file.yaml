@@ -1,0 +1,34 @@
+sxm_file: 'gp.sxm'
+circle_input_path: 'gp_coordinates.csv'
+stm_grid_path: null
+sugars:
+  Glc: 'C([C@@H]1[C@H]([C@@H]([C@H]([C@@H](O1)O)O)O)O)O'
+experimental_positions:
+  Glc: [0, 1]
+conformer_parameters:
+  num_conformers: 30
+  max_keep: 1
+conformer_selection:
+  strategy: lowest_energy
+root_mol: 'Glc_1'
+direction:
+  - ['Glc_0', 'C1', 'Glc_1', 'C4']
+glycosidic_bonds:
+  - ['Glc_0', 'C1', 'Glc_1', 'C4', 'beta', 'Glc-Glc beta(1-4)']
+peptide:
+  sequence: ['Asn', 'Phe', 'Ala', 'Gly', 'Ala', 'Ser']
+  residues:
+    - {aa: 'Asn', ca_position: 2, functional_position: 3}
+    - {aa: 'Phe', ca_position: 4, functional_position: 5}
+    - {aa: 'Ala', ca_position: 6, functional_position: null}
+    - {aa: 'Gly', ca_position: 7, functional_position: null}
+    - {aa: 'Ala', ca_position: 8, functional_position: null}
+    - {aa: 'Ser', ca_position: 9, functional_position: null}
+peptide_bonds:
+  - sugar_mol: 'Glc_1'
+    sugar_carbon: 'C1'
+    aa_type: 'Asn'
+    residue_index: 0
+    glycosylation_type: 'N-glycosidic'
+    anomeric_config: 'beta'
+    use_spacer: false

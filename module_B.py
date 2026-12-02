@@ -4,7 +4,8 @@ import argparse
 import pickle
 from contextlib import contextmanager
 import pipeline as lpf
-from src.direction_targets import resolve_direction_targets
+from src.direction_targets import (resolve_direction_targets, validate_directions,
+                                   direction_angles, DIRECTION_FLAG_DEG)
 from rdkit.Geometry import rdGeometry
 import numpy as np
 
@@ -390,6 +391,20 @@ def main():
         molecule_data_dict = {}
         mol_name_to_conformer = {}
 
+    # Directions: carbons aimed at points (coordinate entries of `direction`).
+    # They are kept through assembly, joint rotation and REFINE with a free
+    # wobble; one that cannot be met is flagged, never a reason to drop a polymer.
+    directions = lpf.config_directions(config) if sugars else []
+    if directions:
+        print("\n" + "="*70)
+        print("DIRECTIONS")
+        print("="*70)
+        for w in validate_directions(directions, molecule_data_dict):
+            print(f"  ! {w}")
+        for d in directions:
+            t = d['target']
+            print(f"  {d['name']:<16} -> ({t[0]:.2f}, {t[1]:.2f}, {t[2]:.2f}) A")
+
     # ========================================================================
     # GENERATE N INDEPENDENT POLYMERS
     # ========================================================================
@@ -404,6 +419,8 @@ def main():
     assembled_coords = []          # (polymer_idx, label, coords) for duplicate checks
     state_log = []                 # (label, status, polymer_idx, worst_gap, reason)
     rigid_log = []                 # (polymer_idx, label, rigid REFINE report)
+    direction_log = []             # (polymer_idx, label, {name: angle after assembly},
+                                   #  {name: angle after joint rotation}, REFINE rows)
     lipid_log = []                 # (polymer_idx, label, lipid info, before, after)
     if sugars and args.faces == "enumerate":
         face_mol_order, face_states, screening = lpf.plan_face_states(
@@ -420,10 +437,21 @@ def main():
             print(f"  Face pre screen: {n_valid} of {2 ** len(face_mol_order)} states possible")
             for m in face_mol_order:
                 sc = screening.get(m)
-                if sc and sc['note'] in ('face fixed by layout', 'neither face fits'):
+                if sc and sc['note'] in ('face fixed by layout', 'neither face fits',
+                                         'directions conflict'):
                     face = ''.join('0' if f == 1 else '1' for f in sc['valid'])
+                    best = sc.get('direction_best') or {}
+                    dir_note = (f"; best direction angle face0 {best[1]:.0f} deg, face1 "
+                                f"{best[-1]:.0f} deg" if best else "")
                     print(f"    {m}: {sc['note']} (allowed {face}; slack face0 "
-                          f"{sc['slack'][1]:+.2f} A, face1 {sc['slack'][-1]:+.2f} A)")
+                          f"{sc['slack'][1]:+.2f} A, face1 {sc['slack'][-1]:+.2f} A{dir_note})")
+            clash = [m for m in face_mol_order
+                     if screening.get(m, {}).get('note') == 'directions conflict']
+            if clash:
+                print(f"  ! Directions conflict: {', '.join(clash)} cannot meet all their "
+                      f"directions in either face. Both faces are built as close as possible "
+                      f"and the directions are flagged; check the carbon and point of each "
+                      f"direction on these sugars.")
             far = [m for m in face_mol_order
                    if screening.get(m, {}).get('note') == 'neither face fits']
             if far:
@@ -508,6 +536,14 @@ def main():
                                                   f"{rmsd:.2f} A of polymer {prev_idx} ({prev_label}): "
                                                   f"near duplicate")
                                 assembled_coords.append((polymer_idx, label, coords))
+                        dir_assembly, dir_joint = {}, {}
+                        if directions:
+                            if joint_report is not None:
+                                dir_assembly = {r['name']: r['angle_start']
+                                                for r in joint_report['directions']}
+                                dir_joint = {r['name']: r['angle'] for r in joint_report['directions']}
+                            else:
+                                dir_assembly = direction_angles(chain_dict, directions)
                         with timer.section(f"{tag}   Phosphate linkages", level=3):
                             phosphate_bonds_with_names, unbonded_monomers = lpf.add_phosphate_linkages(
                                 config, molecule_data_dict, chain_dict
@@ -656,10 +692,14 @@ def main():
                                 final_with_h, final_no_h, chain_dict,
                                 [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                 fixed_atoms=fixed_atoms, config=rigid_cfg,
-                                pins=lpf.lipid_pins(final_with_h, all_lipids))
+                                pins=lpf.lipid_pins(final_with_h, all_lipids),
+                                directions=directions)
                             success = (rigid_report['max_rigid_rmsd'] < 1e-6
                                        and rigid_report['faces_kept'])
                             rigid_log.append((polymer_idx, face_label, rigid_report))
+                            if directions:
+                                direction_log.append((polymer_idx, face_label, dir_assembly,
+                                                      dir_joint, rigid_report['directions']))
                     else:
                         with timer.section(f"{tag}   Geometry check/fix", level=3):
                             final_with_h = lpf.check_and_fix_geometry(final_with_h)
@@ -755,14 +795,17 @@ def main():
         path = f"{base_name}_rigid_refine.csv"
         with open(path, "w") as fh:
             fh.write("polymer,face_state,rigid_ok,faces_kept,mmff_energy_kcal,mmff_energy_before,"
-                     "worst_linkage_stretch_A,max_xy_drift_A,thickness_A,seconds\n")
+                     "worst_linkage_stretch_A,max_xy_drift_A,thickness_A,seconds,"
+                     "worst_direction_deg\n")
             for pidx, label, rep in rigid_log:
                 stretch = max((r['stretch'] for r in rep['linkages']), default=0.0)
                 drift = max((r['xy_drift'] for r in rep['beads']), default=0.0)
                 fh.write(f"{pidx},{label},{int(rep['max_rigid_rmsd'] < 1e-6)},"
                          f"{int(rep['faces_kept'])},{rep['energy_mmff']:.2f},"
                          f"{rep['energy_mmff_before']:.2f},{stretch:.3f},{drift:.3f},"
-                         f"{max(rep['thickness']):.2f},{rep['run']['seconds']:.1f}\n")
+                         f"{max(rep['thickness']):.2f},{rep['run']['seconds']:.1f},"
+                         + (f"{rep['worst_direction']:.1f}" if rep.get('directions') else "")
+                         + "\n")
         state_path = f"{base_name}_rigid_state.csv"
         with open(state_path, "w") as fh:
             fh.write("polymer,face_state,bead,com_x,com_y,com_z,qx,qy,qz,qw,"
@@ -779,6 +822,37 @@ def main():
             print(f"  polymer {pidx} {label}: MMFF {rep['energy_mmff']:.1f} kcal/mol, "
                   f"faces kept {rep['faces_kept']}, worst stretch "
                   f"{max((r['stretch'] for r in rep['linkages']), default=0.0):+.3f} A")
+
+    if direction_log:
+        path = f"{base_name}_directions.csv"
+        targets = {d['name']: d for d in directions}
+        n_flag = 0
+        with open(path, "w") as fh:
+            fh.write("polymer,face_state,direction,sugar,carbon,target_x,target_y,target_z,"
+                     "angle_assembly_deg,angle_joint_deg,angle_refine_deg,flagged\n")
+            for pidx, label, a_asm, a_joint, refine_rows in direction_log:
+                a_ref = {r['name']: r['angle'] for r in refine_rows}
+                for name, d in targets.items():
+                    final = a_ref.get(name, a_joint.get(name, a_asm.get(name)))
+                    flagged = final is not None and final > DIRECTION_FLAG_DEG
+                    n_flag += int(flagged)
+                    cells = [a_asm.get(name), a_joint.get(name), a_ref.get(name)]
+                    t = d['target']
+                    fh.write(f"{pidx},{label},{name},{d['sugar']},{d['carbon']},"
+                             f"{t[0]:.3f},{t[1]:.3f},{t[2]:.3f},"
+                             + ",".join('' if c is None else f"{c:.1f}" for c in cells)
+                             + f",{int(flagged)}\n")
+        print(f"\nDirections (angle seen from above, flagged above {DIRECTION_FLAG_DEG:.0f} deg) "
+              f"-> {path}")
+        for pidx, label, a_asm, a_joint, refine_rows in direction_log:
+            for r in refine_rows:
+                print(f"  polymer {pidx} {label} {r['name']:<16} assembly "
+                      f"{a_asm.get(r['name'], float('nan')):5.1f}, joint "
+                      f"{a_joint.get(r['name'], float('nan')):5.1f}, REFINE {r['angle']:5.1f} deg"
+                      + ("  FLAGGED" if r['flagged'] else ""))
+        if n_flag:
+            print(f"  {n_flag} direction(s) could not be met; those polymers are built as close as "
+                  f"possible and flagged")
 
     if state_log:
         with open(f"{base_name}_face_states.csv", "w") as fh:

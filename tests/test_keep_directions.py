@@ -356,6 +356,35 @@ def test_refine_conflict_keeps_the_bond_and_flags_the_direction(dimer):
         assert max(link["r_donor"], link["r_acceptor"]) < 1.43 + 0.2
 
 
+def test_refine_does_not_pull_a_sugar_with_a_user_orientation(dimer, refine_states):
+    # A rotation set in the GUI CSV wins over a direction: REFINE measures and
+    # reports the direction but adds no pull on that sugar.
+    from rdkit import Chem
+    from src.rotation_optimization.rigid_refine import RigidRefineConfig, refine_structure
+    from src.rotation_optimization.rigid_refine import build_beads, find_linkages
+    from src.rotation_optimization.rigid_refine.refine import RigidRefine, _State
+
+    t, states = refine_states
+    face, chain_dict, no_h, with_h, glyco, _, _ = states[0]
+    dirs = direction_targets([["Glc_1", "C1", t]])
+    mol = Chem.Mol(with_h)
+    pdb_export.propagate_residue_info_to_h(no_h, mol)
+    bs = build_beads(mol, pdb_export.build_residue_index(mol), chain_dict, verbose=False)
+    links = find_linkages(mol, bs, glyco, verbose=False)
+    eng = RigidRefine(mol, bs, links, RigidRefineConfig(verbose=False), directions=dirs,
+                      fixed_sugars={"Glc_1"})
+    nb = len(bs.beads)
+    st = _State(mol.GetConformer().GetPositions(), bs)
+    st = st.move(np.zeros((nb, 3)), np.tile([0.0, 0.0, 0.9], (nb, 1)), np.zeros((1, 3)))
+    assert eng.energy(st, -100.0, 100.0)[1]["dir"] == 0.0
+
+    fixed_chain = copy.deepcopy(chain_dict)
+    fixed_chain["Glc_1"]["fixed_orientation"] = True
+    _, rep = _quiet(refine_structure, with_h, no_h, fixed_chain, glyco,
+                    config=RigidRefineConfig(verbose=False), directions=dirs)
+    assert rep["directions"][0]["fixed_orientation"] is True
+
+
 def test_refine_without_directions_reports_none(dimer, refine_states):
     from src.rotation_optimization.rigid_refine import RigidRefineConfig, refine_structure
 

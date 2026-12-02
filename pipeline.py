@@ -1322,7 +1322,7 @@ def extract_lipid_tail_indices_3_points(final_no_h, molecule_data_dict):
 # PEPTIDE BUILDING
 # ============================================================================
 
-def build_peptide(config, circles):
+def build_peptide(config, circles, placement='rigid_residues'):
     """
     Build peptide from configuration.
     
@@ -1377,7 +1377,8 @@ def build_peptide(config, circles):
     peptide_data = peptide_building.build_peptide_with_rdkit_ca(
         aa_sequence=peptide_sequence,
         residue_data=residue_data,
-        cyclic=cyclic
+        cyclic=cyclic,
+        placement=placement
     )   
     
     print(f"\n✓ Peptide built: {peptide_data['biln']}")

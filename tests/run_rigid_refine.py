@@ -87,7 +87,8 @@ def main():
                                 face_margin=args.face_margin,
                                 ceiling_margin=args.ceiling_margin, verbose=not args.quiet,
                                 trajectory_path=f"{name}_traj.sdf" if args.trajectory else None)
-        mol_out, report = refine_structure(final_with_h, final_no_h, chain_dict, glyco_defs, config=cfg)
+        mol_out, report = refine_structure(final_with_h, final_no_h, chain_dict, glyco_defs, config=cfg,
+                                           directions=lpf.config_directions(config))
         Chem.MolToMolFile(mol_out, f"{name}.sdf")
         Chem.MolToMolFile(final_with_h, f"{name}_before.sdf")
 

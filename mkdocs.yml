@@ -1,0 +1,43 @@
+site_name: MISO
+site_description: 3D biomolecular models from STM images
+repo_url: https://github.com/tipiorgup/MISO_software
+edit_uri: ""
+use_directory_urls: false
+theme:
+  name: readthedocs
+  navigation_depth: 3
+  highlightjs: false
+extra_css: [extra.css]
+markdown_extensions:
+  - tables
+  - admonition
+  - toc:
+      permalink: "#"
+nav:
+  - Home: index.md
+  - Getting started:
+      - Installation: install.md
+      - Quickstart: quickstart.md
+      - MISO in SXM Viewer (GUI): sxm_viewer.md
+  - How it works:
+      - Pipeline: pipeline.md
+      - Face states: faces.md
+      - Rigid REFINE: refine.md
+  - Inputs:
+      - YAML file: yaml.md
+      - Coordinates and orientations: coordinates.md
+  - Features:
+      - Directions: directions.md
+      - Lipids, PEtN, phosphate: lipids.md
+      - Peptides: peptides.md
+  - Reference:
+      - Command line: cli.md
+      - Constants: constants.md
+      - Output files: outputs.md
+      - GUI engine interface: gui.md
+  - Help:
+      - Troubleshooting: troubleshooting.md
+      - Known issues: issues.md
+  - Development:
+      - Code map and tests: code.md
+      - Hosting these docs: hosting.md

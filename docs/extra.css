@@ -1,0 +1,6 @@
+.wy-nav-content { max-width: 960px; }
+.rst-content table.docutils td, .rst-content table.docutils th,
+.wy-table-responsive table td, .wy-table-responsive table th { white-space: normal; vertical-align: top; }
+.rst-content table { margin-bottom: 24px; border-collapse: collapse; }
+.rst-content table th, .rst-content table td { border: 1px solid #e1e4e5; padding: 8px 12px; }
+.rst-content table th { background: #f3f6f6; }

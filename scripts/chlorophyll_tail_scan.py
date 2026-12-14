@@ -1,0 +1,592 @@
+"""
+Chlorophyll tail scan with MISO tools.
+
+Explores the phytyl tail positions of a chlorophyll lying on a surface while
+the porphyrin (chlorin) ring is held rigid:
+
+    ceiling = ring plane + 4 A  ========================
+                         tail free, sampled + relaxed
+    ring plane z = h  ---[==== ring ====]~~~~ tail ~~~~
+    floor      z = 0  ==================================
+                         ring COM fixed in x, y
+
+Chlorophyll is not flat: the C13(2) carbomethoxy group and the first tail
+carbon (on C17) leave the macrocycle plane by up to 1.7 A, on opposite
+sides.  --ring-height decides where the plane sits:
+
+    touch (default)  h = lift so the lowest ring heavy atom (or the first
+                     tail carbon) touches the floor; h differs per face
+    plane            h = 0, out of plane groups may sit below the floor
+
+For every ring pose (face up / face down, rotation theta about z through the
+ring COM) the script
+
+    1. places the ring rigidly (template geometry, COM x,y kept from the file)
+    2. samples tail torsions, keeps the candidates that best fit the slab
+    3. relaxes each candidate with MISO optimize_with_slab_and_rings
+       (ring atoms frozen, gravity on, floor at z=0, ceiling at h + 4 A)
+    4. scores (MMFF energy + slab penalty) and clusters by tail RMSD
+
+No change to the MISO repository is needed.  Two MISO internals are replaced
+at runtime for this script only:
+
+    calculate_slab_forces         floor at z=0 (only pushes below 0), ceiling
+                                  at h + --ceiling, no rising press
+    run_final_minimization_phase  same polish, plus a flat bottom restraint
+                                  that keeps tail atoms near their slab
+                                  positions (the MISO version has no walls)
+    minimize_with_constraint_no_com
+                                  frozen atoms held by a 1e4 restraint and
+                                  reset exactly after each call; the MISO
+                                  1e15 restraint stalls the minimiser
+
+Force field
+    MMFF cannot type a Mg coordinated porphyrin.  Energies are computed on the
+    free base form (Mg removed, two inner N-H added).  The ring is frozen, so
+    this only changes the ring internal energy, which is the same for every
+    structure.  Output structures have Mg put back (and the two N-H removed).
+
+Note on theta
+    The floor and ceiling are flat, so without an STM height grid every theta
+    gives the same structures rotated.  Give --stm-npz (MISO npz format: x, y,
+    z) to make theta meaningful, or use --angle-step 360 to scan one angle.
+
+Usage
+    python scripts/chlorophyll_tail_scan.py molecule.xyz --out chl_scan
+    python scripts/chlorophyll_tail_scan.py molecule.xyz --out chl_scan \
+        --angle-step 15 --n-tail 4 --workers 4 --stm-npz surface.npz
+"""
+
+import argparse
+import contextlib
+import csv
+import os
+import sys
+import time
+from multiprocessing import Pool
+
+import numpy as np
+from rdkit import Chem
+from rdkit.Chem import AllChem, rdDetermineBonds, rdMolTransforms
+from rdkit.Geometry import Point3D
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from src.rotation_optimization.md import force_field_optimization as ffo  # noqa: E402
+from src.rotation_optimization.md.config import OptimizationConfig       # noqa: E402
+
+
+# ============================================================================
+# Structure preparation
+# ============================================================================
+
+def load_chlorophyll(xyz_path):
+    """
+    Read an XYZ chlorophyll and return the MMFF ready free base molecule.
+
+    Returns dict with
+        mol      : RDKit Mol, free base (no Mg, two inner N-H), with bonds
+        mg_pos   : (3,) Mg position in the input frame
+        nh_h     : indices (in mol) of the two added inner N-H hydrogens
+        nh_n     : indices (in mol) of the two N that carry them
+    """
+    raw = Chem.MolFromXYZFile(xyz_path)
+    if raw is None:
+        raise ValueError(f"Could not read {xyz_path}")
+    pos = raw.GetConformer().GetPositions()
+    mg_idx = [a.GetIdx() for a in raw.GetAtoms() if a.GetSymbol() == "Mg"]
+    if len(mg_idx) != 1:
+        raise ValueError("Expected exactly one Mg atom")
+    mg = mg_idx[0]
+    mg_pos = pos[mg].copy()
+
+    # The four inner N: the N atoms closest to Mg.
+    n_idx = [a.GetIdx() for a in raw.GetAtoms() if a.GetSymbol() == "N"]
+    n_idx = sorted(n_idx, key=lambda i: np.linalg.norm(pos[i] - mg_pos))[:4]
+    # Opposite pairs: the two N farthest from each n.
+    pairs = []
+    for a in n_idx:
+        b = max(n_idx, key=lambda j: np.linalg.norm(pos[j] - pos[a]))
+        p = tuple(sorted((a, b)))
+        if p not in pairs:
+            pairs.append(p)
+
+    last_err = None
+    for pair in pairs:
+        rw = Chem.RWMol(raw)
+        conf = rw.GetConformer()
+        for n in pair:
+            v = mg_pos - pos[n]
+            v /= np.linalg.norm(v)
+            h = rw.AddAtom(Chem.Atom(1))
+            conf.SetAtomPosition(h, Point3D(*(pos[n] + 1.01 * v)))
+        rw.RemoveAtom(mg)
+        mol = rw.GetMol()
+        try:
+            rdDetermineBonds.DetermineBonds(mol, charge=0)
+            Chem.SanitizeMol(mol)
+        except Exception as e:  # try the other tautomer
+            last_err = e
+            continue
+        if AllChem.MMFFGetMoleculeProperties(mol) is None:
+            last_err = "MMFF typing failed"
+            continue
+        n_atoms = mol.GetNumAtoms()
+        nh_h = [n_atoms - 2, n_atoms - 1]
+        nh_n = [mol.GetAtomWithIdx(h).GetNeighbors()[0].GetIdx() for h in nh_h]
+        return {"mol": mol, "mg_pos": mg_pos, "nh_h": nh_h, "nh_n": nh_n}
+    raise RuntimeError(f"Could not build an MMFF free base form: {last_err}")
+
+
+def split_ring_tail(mol):
+    """
+    rigid : ring system atoms, small substituents, all their H
+    tail  : the largest acyclic side chain (propionate + phytyl), with H
+    anchor: (ring atom, first tail atom)
+    """
+    ring_atoms = {a.GetIdx() for a in mol.GetAtoms() if a.IsInRing()}
+    rest = [i for i in range(mol.GetNumAtoms()) if i not in ring_atoms]
+    # Connected components of the non ring atoms.
+    seen, comps = set(), []
+    for s in rest:
+        if s in seen:
+            continue
+        comp, stack = [], [s]
+        seen.add(s)
+        while stack:
+            i = stack.pop()
+            comp.append(i)
+            for nb in mol.GetAtomWithIdx(i).GetNeighbors():
+                j = nb.GetIdx()
+                if j not in ring_atoms and j not in seen:
+                    seen.add(j)
+                    stack.append(j)
+        comps.append(comp)
+    tail = max(comps, key=len)
+    tail_set = set(tail)
+    rigid = sorted(set(range(mol.GetNumAtoms())) - tail_set)
+    anchor = None
+    for i in tail:
+        for nb in mol.GetAtomWithIdx(i).GetNeighbors():
+            if nb.GetIdx() in ring_atoms:
+                anchor = (nb.GetIdx(), i)
+    macro = sorted(i for i in ring_atoms if mol.GetAtomWithIdx(i).GetAtomicNum() > 1)
+    return rigid, sorted(tail), anchor, macro
+
+
+def tail_torsions(mol, tail, anchor):
+    """
+    Rotatable tail torsions as (i, j, k, l) with j closer to the ring, so
+    SetDihedral moves the far (tail end) side.  Ester C(=O)-O bonds and
+    double bonds keep the template value.
+    """
+    tail_set = set(tail)
+    # Bond distance from the ring anchor, to orient each torsion.
+    dmat = Chem.GetDistanceMatrix(mol)
+    ring_atom = anchor[0]
+    tors = []
+    for b in mol.GetBonds():
+        if b.GetBondType() != Chem.BondType.SINGLE or b.IsInRing():
+            continue
+        j, k = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        if dmat[ring_atom, j] > dmat[ring_atom, k]:
+            j, k = k, j
+        if k not in tail_set:
+            continue
+        aj, ak = mol.GetAtomWithIdx(j), mol.GetAtomWithIdx(k)
+        if aj.GetAtomicNum() == 1 or ak.GetAtomicNum() == 1:
+            continue
+        heavy_k = [n.GetIdx() for n in ak.GetNeighbors()
+                   if n.GetIdx() != j and n.GetAtomicNum() > 1]
+        heavy_j = [n.GetIdx() for n in aj.GetNeighbors()
+                   if n.GetIdx() != k and n.GetAtomicNum() > 1]
+        if not heavy_k or not heavy_j:
+            continue  # terminal methyl
+        # Ester C(=O)-O: keep the template (Z) geometry.
+        def is_carbonyl_c(a):
+            return a.GetSymbol() == "C" and any(
+                bb.GetBondType() == Chem.BondType.DOUBLE and
+                bb.GetOtherAtom(a).GetSymbol() == "O" for bb in a.GetBonds())
+        if (is_carbonyl_c(aj) and ak.GetSymbol() == "O") or \
+           (is_carbonyl_c(ak) and aj.GetSymbol() == "O"):
+            continue
+        tors.append((heavy_j[0], j, k, heavy_k[0]))
+    return tors
+
+
+# ============================================================================
+# Ring pose
+# ============================================================================
+
+def ring_frame(pos, macro, masses):
+    """COM (mass weighted, macrocycle heavy atoms) and unit normal."""
+    w = masses[macro]
+    com = (pos[macro] * w[:, None]).sum(0) / w.sum()
+    _, _, vt = np.linalg.svd(pos[macro] - com)
+    n = vt[2]
+    if n[2] < 0:  # face up = the file's own side facing +z
+        n = -n
+    return com, n
+
+
+def rotation_to_z(n):
+    z = np.array([0.0, 0.0, 1.0])
+    v = np.cross(n, z)
+    s, c = np.linalg.norm(v), float(np.dot(n, z))
+    if s < 1e-9:
+        return np.eye(3) if c > 0 else np.diag([1.0, -1.0, -1.0])
+    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    return np.eye(3) + vx + vx @ vx * ((1 - c) / s ** 2)
+
+
+def rot_z(theta_deg):
+    t = np.radians(theta_deg)
+    return np.array([[np.cos(t), -np.sin(t), 0], [np.sin(t), np.cos(t), 0], [0, 0, 1]])
+
+
+FLIP_X = np.diag([1.0, -1.0, -1.0])  # face down: 180 deg about x
+
+
+def pose_positions(pos0, com, normal, face, theta, com_xy):
+    """Rigidly place the whole molecule: ring plane on z=0, COM at com_xy."""
+    R = rotation_to_z(normal)
+    if face == "down":
+        R = FLIP_X @ R
+    R = rot_z(theta) @ R
+    new = (pos0 - com) @ R.T
+    new[:, 0] += com_xy[0]
+    new[:, 1] += com_xy[1]
+    return new, R
+
+
+def set_positions(mol, xyz):
+    conf = mol.GetConformer()
+    for i, p in enumerate(xyz):
+        conf.SetAtomPosition(i, Point3D(*p))
+
+
+# ============================================================================
+# Tail sampling
+# ============================================================================
+
+def slab_penalty(z, ceiling):
+    return float(np.sum(np.clip(-z, 0, None) + np.clip(z - ceiling, 0, None)))
+
+
+def clash_count(xyz, tail_heavy, other_heavy, far_pairs_mask, cutoff=2.6):
+    d = np.linalg.norm(xyz[tail_heavy][:, None, :] - xyz[other_heavy][None, :, :], axis=2)
+    return int(np.sum((d < cutoff) & far_pairs_mask))
+
+
+def sample_tails(mol, pos_posed, tail, torsions, ceiling, n_keep, n_trials,
+                 rng, min_rmsd=1.5):
+    """
+    Random staggered torsions (60/180/300 +- 20 deg), scored by
+    slab penalty + clashes.  Returns up to n_keep diverse candidates.
+    """
+    heavy = np.array([a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1])
+    tail_set = set(tail)
+    tail_heavy = np.array([i for i in heavy if i in tail_set])
+    other_heavy = heavy  # tail vs everything, bonded neighbours masked out
+    dmat = Chem.GetDistanceMatrix(mol)
+    far = dmat[np.ix_(tail_heavy, other_heavy)] > 3
+
+    work = Chem.Mol(mol)
+    set_positions(work, pos_posed)
+    conf = work.GetConformer()
+    cands = []
+    for trial in range(n_trials):
+        set_positions(work, pos_posed)
+        if trial > 0:  # trial 0 = template tail
+            vals = rng.choice([60.0, 180.0, 300.0], size=len(torsions)) + \
+                rng.uniform(-20, 20, size=len(torsions))
+            for t, v in zip(torsions, vals):
+                rdMolTransforms.SetDihedralDeg(conf, *t, float(v))
+        xyz = conf.GetPositions()
+        score = slab_penalty(xyz[tail_heavy, 2], ceiling) + \
+            2.0 * clash_count(xyz, tail_heavy, other_heavy, far)
+        cands.append((score, xyz.copy()))
+
+    cands.sort(key=lambda c: c[0])
+    kept = []
+    for score, xyz in cands:
+        if all(np.sqrt(np.mean(np.sum((xyz[tail_heavy] - k[1][tail_heavy]) ** 2, 1)))
+               > min_rmsd for k in kept):
+            kept.append((score, xyz))
+        if len(kept) >= n_keep:
+            break
+    return kept
+
+
+# ============================================================================
+# MISO patches (this process only)
+# ============================================================================
+
+PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3}
+
+
+def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
+    """Floor at z=0 that only pushes below 0, ceiling at PATCH['ceiling']."""
+    z = positions[:, 2]
+    zc = PATCH["ceiling"]
+    f = np.zeros_like(positions)
+    below = z < 0.5
+    f[below, 2] += slab_force_scale * 200 * np.exp(-15 * (z[below] + 0.3))
+    above = z > zc - 0.5
+    f[above, 2] -= slab_force_scale * 100 * np.exp(10 * (z[above] - zc))
+    return f
+
+
+FIX_K = 1.0e4  # position restraint for frozen atoms; MISO uses 1e15, which
+               # stalls BFGS (the minimiser then barely moves any atom)
+
+
+def _minimize_fixed(mol, props, fixed_atoms, max_its, tail_box=None):
+    """MMFF minimisation with frozen atoms: stiff restraint, then exact reset."""
+    conf = mol.GetConformer()
+    ref = {i: conf.GetAtomPosition(i) for i in fixed_atoms}
+    ff = AllChem.MMFFGetMoleculeForceField(mol, props)
+    if ff is None:
+        return False
+    for i in fixed_atoms:
+        ff.MMFFAddPositionConstraint(i, 0.0, FIX_K)
+    if tail_box is not None:
+        for i in PATCH["tail"]:
+            ff.MMFFAddPositionConstraint(i, tail_box, 100.0)
+    ff.Initialize()
+    ff.Minimize(maxIts=max_its)
+    for i, p in ref.items():
+        conf.SetAtomPosition(i, p)
+    return True
+
+
+def minimize_fixed_no_com(mol, props, use_mmff, fixed_atoms, n_atoms,
+                          max_iterations, torsion_constraints=None):
+    """Replacement for MISO minimize_with_constraint_no_com (phases 1 and 2)."""
+    return _minimize_fixed(mol, props, fixed_atoms or [], max_iterations)
+
+
+def final_minimization_in_slab(mol_copy, props, use_mmff, config,
+                               fixed_atoms=None, trajectory_path=None,
+                               torsion_constraints=None):
+    """MISO phase 3 polish, with tail atoms kept within tail_box of the slab result."""
+    for _ in range(50):
+        _minimize_fixed(mol_copy, props, fixed_atoms or [], 4,
+                        tail_box=PATCH["tail_box"])
+    return mol_copy
+
+
+ffo.calculate_slab_forces = slab_forces_floor_ceiling
+ffo.run_final_minimization_phase = final_minimization_in_slab
+ffo.minimize_with_constraint_no_com = minimize_fixed_no_com
+
+
+# ============================================================================
+# One job
+# ============================================================================
+
+def run_job(job):
+    mol = Chem.Mol(job["mol"])
+    set_positions(mol, job["xyz"])
+    PATCH["ceiling"] = job["ceiling"]
+    PATCH["tail"] = job["tail"]
+    np.random.seed(job["seed"])
+    cfg = OptimizationConfig(
+        compression_steps=job["compression_steps"],
+        enable_ring_rotation=False,
+        fixed_atoms=list(job["rigid"]),
+        save_images=False,
+        output_name=os.path.join(job["out"], "logs", job["name"]),
+    )
+    t0 = time.perf_counter()
+    log_path = os.path.join(job["out"], "logs", job["name"] + ".log")
+    with open(log_path, "w") as log, contextlib.redirect_stdout(log):
+        opt, ok = ffo.optimize_with_slab_and_rings(
+            mol, cfg, stm_npy_path=job.get("stm_npz"))
+    xyz = opt.GetConformer().GetPositions()
+    props = AllChem.MMFFGetMoleculeProperties(opt)
+    energy = AllChem.MMFFGetMoleculeForceField(opt, props).CalcEnergy()
+    tail_heavy = [i for i in job["tail"] if opt.GetAtomWithIdx(i).GetAtomicNum() > 1]
+    zt = xyz[tail_heavy, 2]
+    ring_shift = float(np.max(np.linalg.norm(xyz[job["rigid"]] - job["xyz"][job["rigid"]], axis=1)))
+    return {
+        "name": job["name"], "face": job["face"], "theta": job["theta"],
+        "tail_id": job["tail_id"], "ok": bool(ok), "ring_plane_z": job["ceiling"] - job["ceil_off"],
+        "energy": float(energy),
+        "slab_penalty": slab_penalty(zt, job["ceiling"]),
+        "tail_z_min": float(zt.min()), "tail_z_max": float(zt.max()),
+        "tail_on_floor_frac": float(np.mean(zt < 1.5)),
+        "ring_max_shift": ring_shift,
+        "seconds": time.perf_counter() - t0,
+        "xyz": xyz,
+    }
+
+
+# ============================================================================
+# Output
+# ============================================================================
+
+def with_mg(mol_ff, xyz, mg_pos_posed, nh_h, nh_n):
+    """Chlorophyll for output: drop the inner N-H, N(-1) x2, Mg(+2), ionic."""
+    m = Chem.RWMol(mol_ff)
+    set_positions(m, xyz)
+    for n in nh_n:
+        m.GetAtomWithIdx(n).SetFormalCharge(-1)
+        m.GetAtomWithIdx(n).SetNoImplicit(True)
+    for h in sorted(nh_h, reverse=True):
+        m.RemoveAtom(h)
+    mg = m.AddAtom(Chem.Atom(12))
+    m.GetAtomWithIdx(mg).SetFormalCharge(2)
+    m.GetConformer().SetAtomPosition(mg, Point3D(*mg_pos_posed))
+    out = m.GetMol()
+    Chem.SanitizeMol(out)
+    return out
+
+
+def tail_rmsd(a, b, tail_heavy):
+    return float(np.sqrt(np.mean(np.sum((a[tail_heavy] - b[tail_heavy]) ** 2, 1))))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("xyz", help="chlorophyll XYZ, ring at its STM position")
+    ap.add_argument("--out", default="chl_scan")
+    ap.add_argument("--faces", default="up,down")
+    ap.add_argument("--angle-step", type=float, default=15.0)
+    ap.add_argument("--ceiling", type=float, default=4.0, help="A above ring plane")
+    ap.add_argument("--ring-height", choices=["touch", "plane"], default="touch",
+                    help="touch: lowest ring atom on the floor; plane: ring plane at z=0")
+    ap.add_argument("--n-tail", type=int, default=4, help="tail candidates per face")
+    ap.add_argument("--n-trials", type=int, default=3000, help="random tail draws per face")
+    ap.add_argument("--compression-steps", type=int, default=100)
+    ap.add_argument("--cluster-rmsd", type=float, default=1.0)
+    ap.add_argument("--stm-npz", default=None, help="MISO STM height grid (x, y, z)")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    ap.add_argument("--seed", type=int, default=7)
+    args = ap.parse_args()
+
+    os.makedirs(os.path.join(args.out, "logs"), exist_ok=True)
+    rng = np.random.default_rng(args.seed)
+
+    data = load_chlorophyll(args.xyz)
+    mol = data["mol"]
+    rigid, tail, anchor, macro = split_ring_tail(mol)
+    torsions = tail_torsions(mol, tail, anchor)
+    pos0 = mol.GetConformer().GetPositions()
+    masses = np.array([a.GetMass() for a in mol.GetAtoms()])
+    com, normal = ring_frame(pos0, macro, masses)
+    tail_heavy = [i for i in tail if mol.GetAtomWithIdx(i).GetAtomicNum() > 1]
+
+    faces = [f.strip() for f in args.faces.split(",") if f.strip()]
+    thetas = list(np.arange(0.0, 360.0, args.angle_step)) if args.angle_step < 360 else [0.0]
+    print(f"Atoms {mol.GetNumAtoms()} | rigid {len(rigid)} | tail {len(tail)} "
+          f"| tail torsions {len(torsions)}")
+    print(f"Ring COM (file) {com.round(3)} | normal {normal.round(3)}")
+    print(f"Faces {faces} | angles {len(thetas)} | tails per face {args.n_tail} "
+          f"| ceiling {args.ceiling} A above ring plane | ring height {args.ring_height}")
+    if args.stm_npz is None and len(thetas) > 1:
+        print("NOTE: no --stm-npz, flat surface: every theta is the same structure "
+              "rotated. Tails are sampled once per face and rotated.")
+
+    jobs = []
+    face_lift = {}
+    for face in faces:
+        # Sample tails once per face at theta = 0; the slab only sees z, so
+        # the same candidates hold for every theta (rotate about z).
+        xyz0, _ = pose_positions(pos0, com, normal, face, 0.0, com[:2])
+        # Lift: ring plane height h for this face.
+        if args.ring_height == "touch":
+            low = [i for i in rigid if mol.GetAtomWithIdx(i).GetAtomicNum() > 1]
+            low.append(anchor[1])
+            lift = float(-xyz0[low, 2].min())
+        else:
+            lift = 0.0
+        xyz0[:, 2] += lift
+        ceil_z = lift + args.ceiling
+        face_lift[face] = lift
+        print(f"Face {face}: ring plane at z = {lift:.2f} A, ceiling at z = {ceil_z:.2f} A")
+        kept = sample_tails(mol, xyz0, tail, torsions, ceil_z,
+                            args.n_tail, args.n_trials, rng)
+        print(f"Face {face}: kept {len(kept)} tails, pre scores "
+              f"{[round(k[0], 2) for k in kept]}")
+        for theta in thetas:
+            Rz = rot_z(theta)
+            for t_id, (_, xyz) in enumerate(kept):
+                c = np.array([com[0], com[1], lift])
+                xyz_t = (xyz - c) @ Rz.T + c
+                jobs.append({
+                    "name": f"{face}_a{int(round(theta)):03d}_t{t_id}",
+                    "face": face, "theta": float(theta), "tail_id": t_id,
+                    "mol": mol, "xyz": xyz_t, "rigid": rigid, "tail": tail,
+                    "ceiling": ceil_z, "ceil_off": args.ceiling, "out": args.out,
+                    "compression_steps": args.compression_steps,
+                    "stm_npz": args.stm_npz,
+                    "seed": int(rng.integers(1 << 30)),
+                })
+
+    print(f"Running {len(jobs)} MISO relaxations on {args.workers} workers")
+    t0 = time.perf_counter()
+    results = []
+    with Pool(args.workers) as pool:
+        for k, r in enumerate(pool.imap_unordered(run_job, jobs), 1):
+            results.append(r)
+            print(f"  [{k}/{len(jobs)}] {r['name']} E={r['energy']:.1f} "
+                  f"slab_pen={r['slab_penalty']:.2f} ({r['seconds']:.0f} s)", flush=True)
+    print(f"Done in {time.perf_counter() - t0:.0f} s")
+
+    # Score: energy, slab violations penalised.
+    for r in results:
+        r["score"] = r["energy"] + 100.0 * r["slab_penalty"]
+    results.sort(key=lambda r: r["score"])
+
+    # Cluster by tail RMSD (lab frame, so pose matters), greedy by score.
+    reps = []
+    for r in results:
+        for c_id, rep in enumerate(reps):
+            if r["face"] == rep["face"] and tail_rmsd(r["xyz"], rep["xyz"], tail_heavy) < args.cluster_rmsd:
+                r["cluster"] = c_id
+                break
+        else:
+            r["cluster"] = len(reps)
+            reps.append(r)
+
+    # Mg position follows the ring pose (rigid, so use the same transform).
+    def mg_posed(r):
+        R = rotation_to_z(normal)
+        if r["face"] == "down":
+            R = FLIP_X @ R
+        R = rot_z(r["theta"]) @ R
+        p = (data["mg_pos"] - com) @ R.T
+        return np.array([p[0] + com[0], p[1] + com[1], p[2] + face_lift[r["face"]]])
+
+    fields = ["rank", "name", "face", "theta", "tail_id", "cluster", "score", "ring_plane_z",
+              "energy", "slab_penalty", "tail_z_min", "tail_z_max",
+              "tail_on_floor_frac", "ring_max_shift", "ok", "seconds"]
+    with open(os.path.join(args.out, "results.csv"), "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        for rank, r in enumerate(results, 1):
+            r["rank"] = rank
+            w.writerow({k: (round(r[k], 4) if isinstance(r[k], float) else r[k]) for k in fields})
+
+    def write_sdf(path, rows):
+        sw = Chem.SDWriter(path)
+        for r in rows:
+            m = with_mg(mol, r["xyz"], mg_posed(r), data["nh_h"], data["nh_n"])
+            m.SetProp("_Name", r["name"])
+            for k in fields:
+                m.SetProp(k, str(round(r[k], 4) if isinstance(r[k], float) else r[k]))
+            sw.write(m)
+        sw.close()
+
+    write_sdf(os.path.join(args.out, "ranked_all.sdf"), results)
+    write_sdf(os.path.join(args.out, "cluster_representatives.sdf"), reps)
+    print(f"Clusters: {len(reps)} | wrote {args.out}/results.csv, ranked_all.sdf, "
+          f"cluster_representatives.sdf")
+
+
+if __name__ == "__main__":
+    main()

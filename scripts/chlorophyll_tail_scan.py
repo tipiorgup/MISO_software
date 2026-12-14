@@ -280,11 +280,10 @@ def clash_count(xyz, tail_heavy, other_heavy, far_pairs_mask, cutoff=2.6):
     return int(np.sum((d < cutoff) & far_pairs_mask))
 
 
-def sample_tails(mol, pos_posed, tail, torsions, ceiling, n_keep, n_trials,
-                 rng, min_rmsd=1.5):
+def tail_candidates(mol, pos_posed, tail, torsions, ceiling, n_trials, rng):
     """
-    Random staggered torsions (60/180/300 +- 20 deg), scored by
-    slab penalty + clashes.  Returns up to n_keep diverse candidates.
+    Random staggered torsions (60/180/300 +- 20 deg).  Returns a list of
+    (score, xyz), score = slab penalty + 2 x clashes, sorted by score.
     """
     heavy = np.array([a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1])
     tail_set = set(tail)
@@ -308,8 +307,17 @@ def sample_tails(mol, pos_posed, tail, torsions, ceiling, n_keep, n_trials,
         score = slab_penalty(xyz[tail_heavy, 2], ceiling) + \
             2.0 * clash_count(xyz, tail_heavy, other_heavy, far)
         cands.append((score, xyz.copy()))
-
     cands.sort(key=lambda c: c[0])
+    return cands
+
+
+def sample_tails(mol, pos_posed, tail, torsions, ceiling, n_keep, n_trials,
+                 rng, min_rmsd=1.5):
+    """Up to n_keep diverse, best scoring random tails."""
+    tail_set = set(tail)
+    tail_heavy = np.array([a.GetIdx() for a in mol.GetAtoms()
+                           if a.GetAtomicNum() > 1 and a.GetIdx() in tail_set])
+    cands = tail_candidates(mol, pos_posed, tail, torsions, ceiling, n_trials, rng)
     kept = []
     for score, xyz in cands:
         if all(np.sqrt(np.mean(np.sum((xyz[tail_heavy] - k[1][tail_heavy]) ** 2, 1)))
@@ -320,11 +328,52 @@ def sample_tails(mol, pos_posed, tail, torsions, ceiling, n_keep, n_trials,
     return kept
 
 
+def tail_end_atom(mol, tail, anchor):
+    """Isopropyl CH at the far end of the phytyl chain (farthest branching C)."""
+    dmat = Chem.GetDistanceMatrix(mol)
+    tail_set = set(tail)
+    cands = []
+    for i in tail:
+        a = mol.GetAtomWithIdx(i)
+        if a.GetAtomicNum() <= 1:
+            continue
+        heavy_deg = sum(1 for n in a.GetNeighbors() if n.GetAtomicNum() > 1)
+        if heavy_deg >= 2 and i in tail_set:
+            cands.append(i)
+    return max(cands, key=lambda i: dmat[anchor[0], i])
+
+
+def fibonacci_hemisphere(n, center_xy, z_floor, radius_xy, height):
+    """
+    n points on a half ellipsoid: semi axes radius_xy (x, y) and height (z).
+    Point 0 on the equator at the floor, point n-1 at the pole.  Uniform in
+    z fraction (equal area on a sphere) with golden angle azimuth steps.
+    """
+    golden = np.pi * (3.0 - np.sqrt(5.0))
+    pts = []
+    for k in range(n):
+        u = k / (n - 1) if n > 1 else 1.0
+        r = np.sqrt(max(0.0, 1.0 - u * u))
+        phi = k * golden
+        pts.append([center_xy[0] + radius_xy * r * np.cos(phi),
+                    center_xy[1] + radius_xy * r * np.sin(phi),
+                    z_floor + height * u])
+    return np.array(pts)
+
+
+def best_for_target(cands, end_idx, target, w_score=2.0):
+    """Candidate whose tail end is closest to target, slab and clashes penalised."""
+    costs = [np.linalg.norm(xyz[end_idx] - target) + w_score * sc for sc, xyz in cands]
+    k = int(np.argmin(costs))
+    return cands[k]
+
+
 # ============================================================================
 # MISO patches (this process only)
 # ============================================================================
 
-PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3}
+PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3,
+         "end": None, "target": None, "pull_k": 10.0}
 
 
 def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
@@ -336,6 +385,9 @@ def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
     f[below, 2] += slab_force_scale * 200 * np.exp(-15 * (z[below] + 0.3))
     above = z > zc - 0.5
     f[above, 2] -= slab_force_scale * 100 * np.exp(10 * (z[above] - zc))
+    if PATCH["target"] is not None:  # spring on the tail end atom
+        e = PATCH["end"]
+        f[e] += PATCH["pull_k"] * (PATCH["target"] - positions[e])
     return f
 
 
@@ -355,6 +407,10 @@ def _minimize_fixed(mol, props, fixed_atoms, max_its, tail_box=None):
     if tail_box is not None:
         for i in PATCH["tail"]:
             ff.MMFFAddPositionConstraint(i, tail_box, 100.0)
+    if PATCH["target"] is not None:  # pull the tail end to its target point
+        ff.AddExtraPoint(*[float(v) for v in PATCH["target"]], fixed=True)
+        ff.MMFFAddDistanceConstraint(PATCH["end"], mol.GetNumAtoms(), False,
+                                     0.0, 0.0, PATCH["pull_k"])
     ff.Initialize()
     ff.Minimize(maxIts=max_its)
     for i, p in ref.items():
@@ -392,6 +448,9 @@ def run_job(job):
     set_positions(mol, job["xyz"])
     PATCH["ceiling"] = job["ceiling"]
     PATCH["tail"] = job["tail"]
+    PATCH["end"] = job.get("end")
+    PATCH["target"] = job.get("target")
+    PATCH["pull_k"] = job.get("pull_k", 10.0)
     np.random.seed(job["seed"])
     cfg = OptimizationConfig(
         compression_steps=job["compression_steps"],
@@ -419,6 +478,10 @@ def run_job(job):
         "tail_z_min": float(zt.min()), "tail_z_max": float(zt.max()),
         "tail_on_floor_frac": float(np.mean(zt < 1.5)),
         "ring_max_shift": ring_shift,
+        "target": "" if job.get("target") is None else
+                  " ".join(f"{v:.2f}" for v in job["target"]),
+        "end_to_target": float("nan") if job.get("target") is None else
+                         float(np.linalg.norm(xyz[job["end"]] - job["target"])),
         "seconds": time.perf_counter() - t0,
         "xyz": xyz,
     }
@@ -463,6 +526,15 @@ def main():
     ap.add_argument("--n-trials", type=int, default=3000, help="random tail draws per face")
     ap.add_argument("--compression-steps", type=int, default=100)
     ap.add_argument("--cluster-rmsd", type=float, default=1.0)
+    ap.add_argument("--n-configs", type=int, default=0,
+                    help="hemisphere mode: N Fibonacci target points for the tail "
+                         "end, each run on every face (0 = random tails mode)")
+    ap.add_argument("--hemi-radius", type=float, default=20.0,
+                    help="hemisphere radius in x, y (A)")
+    ap.add_argument("--hemi-top", type=float, default=0.5,
+                    help="pole sits this far below the ceiling (A)")
+    ap.add_argument("--pull-k", type=float, default=10.0,
+                    help="spring on the tail end toward its target (kcal/mol/A^2)")
     ap.add_argument("--stm-npz", default=None, help="MISO STM height grid (x, y, z)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--seed", type=int, default=7)
@@ -482,6 +554,8 @@ def main():
 
     faces = [f.strip() for f in args.faces.split(",") if f.strip()]
     thetas = list(np.arange(0.0, 360.0, args.angle_step)) if args.angle_step < 360 else [0.0]
+    if args.n_configs > 0:
+        thetas = [0.0]  # the hemisphere already covers every in plane direction
     print(f"Atoms {mol.GetNumAtoms()} | rigid {len(rigid)} | tail {len(tail)} "
           f"| tail torsions {len(torsions)}")
     print(f"Ring COM (file) {com.round(3)} | normal {normal.round(3)}")
@@ -493,6 +567,8 @@ def main():
 
     jobs = []
     face_lift = {}
+    hemi_rows = []
+    end_idx = tail_end_atom(mol, tail, anchor)
     for face in faces:
         # Sample tails once per face at theta = 0; the slab only sees z, so
         # the same candidates hold for every theta (rotate about z).
@@ -508,6 +584,28 @@ def main():
         ceil_z = lift + args.ceiling
         face_lift[face] = lift
         print(f"Face {face}: ring plane at z = {lift:.2f} A, ceiling at z = {ceil_z:.2f} A")
+        if args.n_configs > 0:
+            # Hemisphere mode: one job per target point, theta = 0.
+            cands = tail_candidates(mol, xyz0, tail, torsions, ceil_z,
+                                    args.n_trials, rng)
+            anchor_xy = xyz0[anchor[1], :2]
+            pts = fibonacci_hemisphere(args.n_configs, anchor_xy, 0.0,
+                                       args.hemi_radius, ceil_z - args.hemi_top)
+            hemi_rows.extend((face, k, p) for k, p in enumerate(pts))
+            for k, target in enumerate(pts):
+                sc, xyz = best_for_target(cands, end_idx, target)
+                jobs.append({
+                    "name": f"{face}_p{k:03d}", "face": face, "theta": 0.0,
+                    "tail_id": k, "mol": mol, "xyz": xyz, "rigid": rigid,
+                    "tail": tail, "ceiling": ceil_z, "ceil_off": args.ceiling,
+                    "out": args.out, "compression_steps": args.compression_steps,
+                    "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
+                    "end": end_idx, "target": target, "pull_k": args.pull_k,
+                })
+            print(f"Face {face}: {len(pts)} hemisphere targets, centre = tail anchor "
+                  f"{anchor_xy.round(2)}, radius {args.hemi_radius} A, "
+                  f"pole z = {ceil_z - args.hemi_top:.2f} A")
+            continue
         kept = sample_tails(mol, xyz0, tail, torsions, ceil_z,
                             args.n_tail, args.n_trials, rng)
         print(f"Face {face}: kept {len(kept)} tails, pre scores "
@@ -527,6 +625,12 @@ def main():
                     "seed": int(rng.integers(1 << 30)),
                 })
 
+    if hemi_rows:
+        with open(os.path.join(args.out, "hemisphere_points.csv"), "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["face", "point", "x", "y", "z"])
+            for face, k, p in hemi_rows:
+                w.writerow([face, k] + [round(float(v), 3) for v in p])
     print(f"Running {len(jobs)} MISO relaxations on {args.workers} workers")
     t0 = time.perf_counter()
     results = []
@@ -563,6 +667,7 @@ def main():
         return np.array([p[0] + com[0], p[1] + com[1], p[2] + face_lift[r["face"]]])
 
     fields = ["rank", "name", "face", "theta", "tail_id", "cluster", "score", "ring_plane_z",
+              "target", "end_to_target",
               "energy", "slab_penalty", "tail_z_min", "tail_z_max",
               "tail_on_floor_frac", "ring_max_shift", "ok", "seconds"]
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as fh:

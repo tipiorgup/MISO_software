@@ -4,19 +4,21 @@ Chlorophyll tail scan with MISO tools.
 Explores the phytyl tail positions of a chlorophyll lying on a surface while
 the porphyrin (chlorin) ring is held rigid:
 
-    ceiling = ring plane + 4 A  ========================
+    ceiling    z = 4 A  ==================================  (never above 4 A)
                          tail free, sampled + relaxed
-    ring plane z = h  ---[==== ring ====]~~~~ tail ~~~~
-    floor      z = 0  ==================================
+    floor      z = 0  ==[==== ring ====]~~~~ tail ~~~~==  ring plane = floor
                          ring COM fixed in x, y
+
+The floor to ceiling gap is at most 4 A (--ceiling, capped at 4).
 
 Chlorophyll is not flat: the C13(2) carbomethoxy group and the first tail
 carbon (on C17) leave the macrocycle plane by up to 1.7 A, on opposite
 sides.  --ring-height decides where the plane sits:
 
-    touch (default)  h = lift so the lowest ring heavy atom (or the first
-                     tail carbon) touches the floor; h differs per face
-    plane            h = 0, out of plane groups may sit below the floor
+    plane (default)  ring plane on the floor (z = 0); the frozen out of
+                     plane groups may sit below it
+    touch            ring lifted so its lowest atom touches the floor; the
+                     ceiling stays 4 A above the floor, so less room above
 
 For every ring pose (face up / face down, rotation theta about z through the
 ring COM) the script
@@ -24,14 +26,14 @@ ring COM) the script
     1. places the ring rigidly (template geometry, COM x,y kept from the file)
     2. samples tail torsions, keeps the candidates that best fit the slab
     3. relaxes each candidate with MISO optimize_with_slab_and_rings
-       (ring atoms frozen, gravity on, floor at z=0, ceiling at h + 4 A)
+       (ring atoms frozen, gravity on, floor at z=0, ceiling at 4 A)
     4. scores (MMFF energy + slab penalty) and clusters by tail RMSD
 
 No change to the MISO repository is needed.  Two MISO internals are replaced
 at runtime for this script only:
 
     calculate_slab_forces         floor at z=0 (only pushes below 0), ceiling
-                                  at h + --ceiling, no rising press
+                                  at --ceiling (max 4 A), no rising press
     run_final_minimization_phase  same polish, plus a flat bottom restraint
                                   that keeps tail atoms near their slab
                                   positions (the MISO version has no walls)
@@ -381,7 +383,7 @@ def best_for_target(cands, end_idx, target, w_score=2.0, mid_idx=None, mid_targe
 PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3,
          "end": None, "target": None, "pull_k": 10.0,
          "mid": None, "mid_target": None,
-         "record": False, "frames": [], "calls": 0}
+         "record": False, "frames": [], "calls": 0, "floor_exempt": []}
 
 
 def record_frame(positions, phase, every=1):
@@ -400,6 +402,7 @@ def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
     zc = PATCH["ceiling"]
     f = np.zeros_like(positions)
     below = z < 0.5
+    below[PATCH["floor_exempt"]] = False  # first tail C: its height is set by the frozen ring
     f[below, 2] += slab_force_scale * 200 * np.exp(-15 * (z[below] + 0.3))
     above = z > zc - 0.5
     f[above, 2] -= slab_force_scale * 100 * np.exp(10 * (z[above] - zc))
@@ -477,6 +480,7 @@ def run_job(job):
     set_positions(mol, job["xyz"])
     PATCH["ceiling"] = job["ceiling"]
     PATCH["tail"] = job["tail"]
+    PATCH["floor_exempt"] = list(job.get("floor_exempt", []))
     PATCH["end"] = job.get("end")
     PATCH["target"] = job.get("target")
     PATCH["mid"] = job.get("mid")
@@ -503,7 +507,8 @@ def run_job(job):
     xyz = opt.GetConformer().GetPositions()
     props = AllChem.MMFFGetMoleculeProperties(opt)
     energy = AllChem.MMFFGetMoleculeForceField(opt, props).CalcEnergy()
-    tail_heavy = [i for i in job["tail"] if opt.GetAtomWithIdx(i).GetAtomicNum() > 1]
+    tail_heavy = [i for i in job["tail"] if opt.GetAtomWithIdx(i).GetAtomicNum() > 1
+                  and i not in set(job.get("floor_exempt", []))]
     zt = xyz[tail_heavy, 2]
     ring_shift = float(np.max(np.linalg.norm(xyz[job["rigid"]] - job["xyz"][job["rigid"]], axis=1)))
     return {
@@ -624,8 +629,9 @@ def main():
     ap.add_argument("--out", default="chl_scan")
     ap.add_argument("--faces", default="up,down")
     ap.add_argument("--angle-step", type=float, default=15.0)
-    ap.add_argument("--ceiling", type=float, default=4.0, help="A above ring plane")
-    ap.add_argument("--ring-height", choices=["touch", "plane"], default="touch",
+    ap.add_argument("--ceiling", type=float, default=4.0,
+                    help="ceiling height above the floor, A (at most 4)")
+    ap.add_argument("--ring-height", choices=["plane", "touch"], default="plane",
                     help="touch: lowest ring atom on the floor; plane: ring plane at z=0")
     ap.add_argument("--n-tail", type=int, default=4, help="tail candidates per face")
     ap.add_argument("--n-trials", type=int, default=3000, help="random tail draws per face")
@@ -640,11 +646,6 @@ def main():
                     help="ring: centred on the ring COM, equator in the ring plane "
                          "(small radius = tail on top of the ring); anchor: centred "
                          "on the tail anchor, equator on the floor")
-    ap.add_argument("--hemi-shape", choices=["flat", "sphere"], default="flat",
-                    help="flat: pole just under the ceiling; sphere: pole at "
-                         "height = radius (use with --no-ceiling)")
-    ap.add_argument("--no-ceiling", action="store_true",
-                    help="switch the ceiling off (floor stays)")
     ap.add_argument("--gravity", type=float, default=None,
                     help="MISO gravity (default: MISO value, 0 = off)")
     ap.add_argument("--hemi-top", type=float, default=0.5,
@@ -662,6 +663,8 @@ def main():
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--seed", type=int, default=7)
     args = ap.parse_args()
+    if args.ceiling > 4.0:
+        raise SystemExit("--ceiling must be at most 4 A (floor to ceiling)")
 
     os.makedirs(os.path.join(args.out, "logs"), exist_ok=True)
     rng = np.random.default_rng(args.seed)
@@ -683,7 +686,7 @@ def main():
           f"| tail torsions {len(torsions)}")
     print(f"Ring COM (file) {com.round(3)} | normal {normal.round(3)}")
     print(f"Faces {faces} | angles {len(thetas)} | tails per face {args.n_tail} "
-          f"| ceiling {args.ceiling} A above ring plane | ring height {args.ring_height}")
+          f"| ceiling {args.ceiling} A above floor | ring height {args.ring_height}")
     if args.stm_npz is None and len(thetas) > 1:
         print("NOTE: no --stm-npz, flat surface: every theta is the same structure "
               "rotated. Tails are sampled once per face and rotated.")
@@ -692,6 +695,8 @@ def main():
     face_lift = {}
     hemi_rows = []
     end_idx = tail_end_atom(mol, tail, anchor)
+    floor_exempt = [anchor[1]] + [n.GetIdx() for n in mol.GetAtomWithIdx(anchor[1]).GetNeighbors()
+                                  if n.GetAtomicNum() == 1]
     path = list(Chem.GetShortestPath(mol, anchor[1], end_idx))
     mid_idx = path[len(path) // 2]  # tail atom halfway along the chain
     for face in faces:
@@ -706,23 +711,22 @@ def main():
         else:
             lift = 0.0
         xyz0[:, 2] += lift
-        ceil_z = 1.0e4 if args.no_ceiling else lift + args.ceiling
+        ceil_z = args.ceiling  # measured from the floor, never above 4 A
         face_lift[face] = lift
         print(f"Face {face}: ring plane at z = {lift:.2f} A, ceiling at z = {ceil_z:.2f} A")
         if args.n_configs > 0:
             # Hemisphere mode: one job per target point, theta = 0.
             cands = tail_candidates(mol, xyz0, tail, torsions, ceil_z,
                                     args.n_trials, rng)
-            if args.hemi_shape == "flat" and args.no_ceiling:
-                raise SystemExit("--hemi-shape flat needs the ceiling; use sphere")
             if args.hemi_centre == "ring":
                 # Centre on the ring COM, equator in the ring plane: small
                 # radii put the tail end on top of the ring.
                 centre_xy, z_eq = com[:2], lift
             else:
                 centre_xy, z_eq = xyz0[anchor[1], :2], 0.0
-            height = args.hemi_radius if args.hemi_shape == "sphere" \
-                else ceil_z - args.hemi_top - z_eq
+            # True half sphere when it fits under the ceiling, otherwise
+            # flattened so the pole sits hemi_top below the ceiling.
+            height = min(args.hemi_radius, ceil_z - args.hemi_top - z_eq)
             pts = fibonacci_hemisphere(args.n_configs, centre_xy, z_eq,
                                        args.hemi_radius, height)
             hemi_rows.extend((face, k, p) for k, p in enumerate(pts))
@@ -745,6 +749,7 @@ def main():
                     "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
                     "end": end_idx, "target": target, "pull_k": args.pull_k,
                     "mid": mid_idx, "mid_target": mid_target, "ref_xyz": xyz0,
+                    "floor_exempt": floor_exempt,
                     "record": args.trajectory,
                     "gravity": args.gravity,
                 })

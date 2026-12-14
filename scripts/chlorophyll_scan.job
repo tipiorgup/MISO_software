@@ -27,7 +27,8 @@ RUN_NAME="${RUN_NAME:-chl_hemi}"
 WORKERS="${WORKERS:-32}"          # keep equal to tasks_per_node
 
 N_CONFIGS="${N_CONFIGS:-100}"      # Fibonacci points (0 = random tail mode)
-HEMI_RADIUS="${HEMI_RADIUS:-16}"   # A, tail reach is about 19 A
+HEMI_RADIUS="${HEMI_RADIUS:-6}"    # A; ring centred: 6 = tail on top of the ring (as the input)
+HEMI_CENTRE="${HEMI_CENTRE:-ring}" # ring: pole above the ring centre; anchor: around the tail start
 PULL_K="${PULL_K:-50}"
 N_TRIALS="${N_TRIALS:-6000}"
 CEILING="${CEILING:-4.0}"          # A above the ring plane
@@ -62,7 +63,7 @@ python scripts/chlorophyll_tail_scan.py input.xyz --out "$RUN_NAME" \
     --n-configs "$N_CONFIGS" --hemi-radius "$HEMI_RADIUS" --pull-k "$PULL_K" \
     --n-trials "$N_TRIALS" --ceiling "$CEILING" --faces "$FACES" \
     --compression-steps "$COMPRESSION_STEPS" --workers "$WORKERS" \
-    --hemi-shape "$HEMI_SHAPE" $CEIL_FLAG
+    --hemi-shape "$HEMI_SHAPE" --hemi-centre "$HEMI_CENTRE" $CEIL_FLAG
 EXIT_CODE=$?
 echo "Scan finished with exit code $EXIT_CODE in $(( SECONDS - START )) s"
 

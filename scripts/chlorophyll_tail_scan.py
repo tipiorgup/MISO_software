@@ -346,13 +346,14 @@ def tail_end_atom(mol, tail, anchor):
 def fibonacci_hemisphere(n, center_xy, z_floor, radius_xy, height):
     """
     n points on a half ellipsoid: semi axes radius_xy (x, y) and height (z).
-    Point 0 on the equator at the floor, point n-1 at the pole.  Uniform in
-    z fraction (equal area on a sphere) with golden angle azimuth steps.
+    Point 0 at the pole (above the centre); the spiral opens downward and
+    point n-1 lies on the equator.  Uniform in z fraction (equal area on a
+    sphere) with golden angle azimuth steps.
     """
     golden = np.pi * (3.0 - np.sqrt(5.0))
     pts = []
     for k in range(n):
-        u = k / (n - 1) if n > 1 else 1.0
+        u = 1.0 - k / (n - 1) if n > 1 else 1.0
         r = np.sqrt(max(0.0, 1.0 - u * u))
         phi = k * golden
         pts.append([center_xy[0] + radius_xy * r * np.cos(phi),
@@ -633,6 +634,10 @@ def main():
                          "end, each run on every face (0 = random tails mode)")
     ap.add_argument("--hemi-radius", type=float, default=20.0,
                     help="hemisphere radius in x, y (A)")
+    ap.add_argument("--hemi-centre", choices=["ring", "anchor"], default="ring",
+                    help="ring: centred on the ring COM, equator in the ring plane "
+                         "(small radius = tail on top of the ring); anchor: centred "
+                         "on the tail anchor, equator on the floor")
     ap.add_argument("--hemi-shape", choices=["flat", "sphere"], default="flat",
                     help="flat: pole just under the ceiling; sphere: pole at "
                          "height = radius (use with --no-ceiling)")
@@ -706,18 +711,28 @@ def main():
             # Hemisphere mode: one job per target point, theta = 0.
             cands = tail_candidates(mol, xyz0, tail, torsions, ceil_z,
                                     args.n_trials, rng)
-            anchor_xy = xyz0[anchor[1], :2]
-            height = args.hemi_radius if args.hemi_shape == "sphere" \
-                else ceil_z - args.hemi_top
             if args.hemi_shape == "flat" and args.no_ceiling:
                 raise SystemExit("--hemi-shape flat needs the ceiling; use sphere")
-            pts = fibonacci_hemisphere(args.n_configs, anchor_xy, 0.0,
+            if args.hemi_centre == "ring":
+                # Centre on the ring COM, equator in the ring plane: small
+                # radii put the tail end on top of the ring.
+                centre_xy, z_eq = com[:2], lift
+            else:
+                centre_xy, z_eq = xyz0[anchor[1], :2], 0.0
+            height = args.hemi_radius if args.hemi_shape == "sphere" \
+                else ceil_z - args.hemi_top - z_eq
+            pts = fibonacci_hemisphere(args.n_configs, centre_xy, z_eq,
                                        args.hemi_radius, height)
             hemi_rows.extend((face, k, p) for k, p in enumerate(pts))
             for k, target in enumerate(pts):
                 mid_target = None
                 if args.mid_point:
                     mid_target = 0.5 * (xyz0[anchor[1]] + target)
+                    # Over the ring, keep the midpoint a stacking distance
+                    # (3.5 A) above the ring plane so the path does not cut
+                    # through the ring.
+                    if np.linalg.norm(mid_target[:2] - com[:2]) < 5.0:
+                        mid_target[2] = max(mid_target[2], lift + 3.5)
                 sc, xyz = best_for_target(cands, end_idx, target,
                                           mid_idx=mid_idx, mid_target=mid_target)
                 jobs.append({
@@ -731,9 +746,9 @@ def main():
                     "record": args.trajectory,
                     "gravity": args.gravity,
                 })
-            print(f"Face {face}: {len(pts)} hemisphere targets, centre = tail anchor "
-                  f"{anchor_xy.round(2)}, radius {args.hemi_radius} A, "
-                  f"pole z = {height:.2f} A")
+            print(f"Face {face}: {len(pts)} hemisphere targets, centre = "
+                  f"{args.hemi_centre} {centre_xy.round(2)}, radius {args.hemi_radius} A, "
+                  f"equator z = {z_eq:.2f} A, pole z = {z_eq + height:.2f} A")
             continue
         kept = sample_tails(mol, xyz0, tail, torsions, ceil_z,
                             args.n_tail, args.n_trials, rng)

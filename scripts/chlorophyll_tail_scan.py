@@ -689,8 +689,14 @@ def main():
 
     write_sdf(os.path.join(args.out, "ranked_all.sdf"), results)
     write_sdf(os.path.join(args.out, "cluster_representatives.sdf"), reps)
-    print(f"Clusters: {len(reps)} | wrote {args.out}/results.csv, ranked_all.sdf, "
-          f"cluster_representatives.sdf")
+    # One file per structure, named by rank: structures/001_up_p004.sdf
+    os.makedirs(os.path.join(args.out, "structures"), exist_ok=True)
+    for r in results:
+        write_sdf(os.path.join(args.out, "structures",
+                               f"{r['rank']:03d}_{r['name']}.sdf"), [r])
+    print(f"Clusters: {len(reps)} | wrote {args.out}/results.csv, ranked_all.sdf "
+          f"({len(results)} structures in one file), cluster_representatives.sdf, "
+          f"structures/ (one file each)")
 
 
 if __name__ == "__main__":

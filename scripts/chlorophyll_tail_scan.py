@@ -514,6 +514,8 @@ def run_job(job):
         "tail_z_min": float(zt.min()), "tail_z_max": float(zt.max()),
         "tail_on_floor_frac": float(np.mean(zt < 1.5)),
         "ring_max_shift": ring_shift,
+        "tail_rmsd_to_input": float("nan") if job.get("ref_xyz") is None else
+            float(np.sqrt(np.mean(np.sum((xyz[tail_heavy] - job["ref_xyz"][tail_heavy]) ** 2, 1)))),
         "target": "" if job.get("target") is None else
                   " ".join(f"{v:.2f}" for v in job["target"]),
         "end_to_target": float("nan") if job.get("target") is None else
@@ -742,7 +744,7 @@ def main():
                     "out": args.out, "compression_steps": args.compression_steps,
                     "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
                     "end": end_idx, "target": target, "pull_k": args.pull_k,
-                    "mid": mid_idx, "mid_target": mid_target,
+                    "mid": mid_idx, "mid_target": mid_target, "ref_xyz": xyz0,
                     "record": args.trajectory,
                     "gravity": args.gravity,
                 })
@@ -812,7 +814,7 @@ def main():
         return np.array([p[0] + com[0], p[1] + com[1], p[2] + face_lift[r["face"]]])
 
     fields = ["rank", "name", "face", "theta", "tail_id", "cluster", "score", "ring_plane_z",
-              "target", "end_to_target", "mid_to_target",
+              "target", "end_to_target", "mid_to_target", "tail_rmsd_to_input",
               "energy", "slab_penalty", "tail_z_min", "tail_z_max",
               "tail_on_floor_frac", "ring_max_shift", "ok", "seconds"]
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as fh:

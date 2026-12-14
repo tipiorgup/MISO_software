@@ -452,7 +452,9 @@ def run_job(job):
     PATCH["target"] = job.get("target")
     PATCH["pull_k"] = job.get("pull_k", 10.0)
     np.random.seed(job["seed"])
+    extra = {} if job.get("gravity") is None else {"gravity": job["gravity"]}
     cfg = OptimizationConfig(
+        **extra,
         compression_steps=job["compression_steps"],
         enable_ring_rotation=False,
         fixed_atoms=list(job["rigid"]),
@@ -472,7 +474,7 @@ def run_job(job):
     ring_shift = float(np.max(np.linalg.norm(xyz[job["rigid"]] - job["xyz"][job["rigid"]], axis=1)))
     return {
         "name": job["name"], "face": job["face"], "theta": job["theta"],
-        "tail_id": job["tail_id"], "ok": bool(ok), "ring_plane_z": job["ceiling"] - job["ceil_off"],
+        "tail_id": job["tail_id"], "ok": bool(ok), "ring_plane_z": job["lift"],
         "energy": float(energy),
         "slab_penalty": slab_penalty(zt, job["ceiling"]),
         "tail_z_min": float(zt.min()), "tail_z_max": float(zt.max()),
@@ -531,6 +533,13 @@ def main():
                          "end, each run on every face (0 = random tails mode)")
     ap.add_argument("--hemi-radius", type=float, default=20.0,
                     help="hemisphere radius in x, y (A)")
+    ap.add_argument("--hemi-shape", choices=["flat", "sphere"], default="flat",
+                    help="flat: pole just under the ceiling; sphere: pole at "
+                         "height = radius (use with --no-ceiling)")
+    ap.add_argument("--no-ceiling", action="store_true",
+                    help="switch the ceiling off (floor stays)")
+    ap.add_argument("--gravity", type=float, default=None,
+                    help="MISO gravity (default: MISO value, 0 = off)")
     ap.add_argument("--hemi-top", type=float, default=0.5,
                     help="pole sits this far below the ceiling (A)")
     ap.add_argument("--pull-k", type=float, default=10.0,
@@ -581,7 +590,7 @@ def main():
         else:
             lift = 0.0
         xyz0[:, 2] += lift
-        ceil_z = lift + args.ceiling
+        ceil_z = 1.0e4 if args.no_ceiling else lift + args.ceiling
         face_lift[face] = lift
         print(f"Face {face}: ring plane at z = {lift:.2f} A, ceiling at z = {ceil_z:.2f} A")
         if args.n_configs > 0:
@@ -589,22 +598,27 @@ def main():
             cands = tail_candidates(mol, xyz0, tail, torsions, ceil_z,
                                     args.n_trials, rng)
             anchor_xy = xyz0[anchor[1], :2]
+            height = args.hemi_radius if args.hemi_shape == "sphere" \
+                else ceil_z - args.hemi_top
+            if args.hemi_shape == "flat" and args.no_ceiling:
+                raise SystemExit("--hemi-shape flat needs the ceiling; use sphere")
             pts = fibonacci_hemisphere(args.n_configs, anchor_xy, 0.0,
-                                       args.hemi_radius, ceil_z - args.hemi_top)
+                                       args.hemi_radius, height)
             hemi_rows.extend((face, k, p) for k, p in enumerate(pts))
             for k, target in enumerate(pts):
                 sc, xyz = best_for_target(cands, end_idx, target)
                 jobs.append({
                     "name": f"{face}_p{k:03d}", "face": face, "theta": 0.0,
                     "tail_id": k, "mol": mol, "xyz": xyz, "rigid": rigid,
-                    "tail": tail, "ceiling": ceil_z, "ceil_off": args.ceiling,
+                    "tail": tail, "ceiling": ceil_z, "ceil_off": args.ceiling, "lift": lift,
                     "out": args.out, "compression_steps": args.compression_steps,
                     "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
                     "end": end_idx, "target": target, "pull_k": args.pull_k,
+                    "gravity": args.gravity,
                 })
             print(f"Face {face}: {len(pts)} hemisphere targets, centre = tail anchor "
                   f"{anchor_xy.round(2)}, radius {args.hemi_radius} A, "
-                  f"pole z = {ceil_z - args.hemi_top:.2f} A")
+                  f"pole z = {height:.2f} A")
             continue
         kept = sample_tails(mol, xyz0, tail, torsions, ceil_z,
                             args.n_tail, args.n_trials, rng)
@@ -619,7 +633,7 @@ def main():
                     "name": f"{face}_a{int(round(theta)):03d}_t{t_id}",
                     "face": face, "theta": float(theta), "tail_id": t_id,
                     "mol": mol, "xyz": xyz_t, "rigid": rigid, "tail": tail,
-                    "ceiling": ceil_z, "ceil_off": args.ceiling, "out": args.out,
+                    "ceiling": ceil_z, "ceil_off": args.ceiling, "lift": lift, "out": args.out,
                     "compression_steps": args.compression_steps,
                     "stm_npz": args.stm_npz,
                     "seed": int(rng.integers(1 << 30)),

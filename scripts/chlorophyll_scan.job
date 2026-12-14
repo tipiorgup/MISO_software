@@ -31,6 +31,8 @@ HEMI_RADIUS="${HEMI_RADIUS:-16}"   # A, tail reach is about 19 A
 PULL_K="${PULL_K:-50}"
 N_TRIALS="${N_TRIALS:-6000}"
 CEILING="${CEILING:-4.0}"          # A above the ring plane
+HEMI_SHAPE="${HEMI_SHAPE:-sphere}" # sphere: pole at height = radius; flat: under the ceiling
+NO_CEILING="${NO_CEILING:-true}"   # true: ceiling off (needed for sphere)
 FACES="${FACES:-up,down}"
 COMPRESSION_STEPS="${COMPRESSION_STEPS:-100}"
 
@@ -52,11 +54,15 @@ mkdir -p scripts && cp "$PROJECT_DIR"/scripts/chlorophyll_tail_scan.py scripts/
 cp "$INPUT_XYZ" ./input.xyz
 export PYTHONPATH="${PYTHONPATH}:$(pwd)"
 
+CEIL_FLAG=""
+[ "$NO_CEILING" = "true" ] && CEIL_FLAG="--no-ceiling"
+
 START=$SECONDS
 python scripts/chlorophyll_tail_scan.py input.xyz --out "$RUN_NAME" \
     --n-configs "$N_CONFIGS" --hemi-radius "$HEMI_RADIUS" --pull-k "$PULL_K" \
     --n-trials "$N_TRIALS" --ceiling "$CEILING" --faces "$FACES" \
-    --compression-steps "$COMPRESSION_STEPS" --workers "$WORKERS"
+    --compression-steps "$COMPRESSION_STEPS" --workers "$WORKERS" \
+    --hemi-shape "$HEMI_SHAPE" $CEIL_FLAG
 EXIT_CODE=$?
 echo "Scan finished with exit code $EXIT_CODE in $(( SECONDS - START )) s"
 

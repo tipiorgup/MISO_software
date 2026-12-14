@@ -1,0 +1,72 @@
+#!/bin/bash
+# Chlorophyll tail scan on the cluster (LoadLeveler, same layout as
+# module_B_scratch.job).  Submit with:  llsubmit scripts/chlorophyll_scan.job
+#
+#@ job_name = chl_scan
+#@ job_type = MPICH
+#@ error = chl_scan.err.$(jobid)
+#@ output = chl_scan.out.$(jobid)
+#@ class = 128core
+#@ restart = no
+#@ node = 1
+#@ tasks_per_node = 32
+#@ wall_clock_limit = 24:00:00
+#@ stack_limit = unlimited
+#@ node_usage = shared
+#@ queue
+
+export OMP_NUM_THREADS=1      # one core per worker, no hidden threading
+
+# =============================================================================
+# Settings: edit the values after :- below
+# =============================================================================
+VENV_PATH="${VENV_PATH:-/home/kk/gomezf/envs_classic/cg_linux}"
+PROJECT_DIR="${PROJECT_DIR:-/home/kk/gomezf/FKF/Glycolipid}"
+INPUT_XYZ="${INPUT_XYZ:-${PROJECT_DIR}/Inputs/molecule_mol7Cl1.xyz}"
+RUN_NAME="${RUN_NAME:-chl_hemi}"
+WORKERS="${WORKERS:-32}"          # keep equal to tasks_per_node
+
+N_CONFIGS="${N_CONFIGS:-100}"      # Fibonacci points (0 = random tail mode)
+HEMI_RADIUS="${HEMI_RADIUS:-16}"   # A, tail reach is about 19 A
+PULL_K="${PULL_K:-50}"
+N_TRIALS="${N_TRIALS:-6000}"
+CEILING="${CEILING:-4.0}"          # A above the ring plane
+FACES="${FACES:-up,down}"
+COMPRESSION_STEPS="${COMPRESSION_STEPS:-100}"
+
+# The scan was tuned with the MISO defaults for gravity and slab force.
+# module_B_scratch.job exports much smaller values (gravity 0.055, slab force
+# 0.075), which would make the floor and ceiling almost soft.  Do not export
+# them in this job, and clear them in case the shell has them set.
+unset DEFAULT_GRAVITY DEFAULT_SLAB_FORCE_SCALE DEFAULT_COMPRESSION_STEPS
+
+# =============================================================================
+source "$VENV_PATH/bin/activate" || { echo "ERROR: venv $VENV_PATH"; exit 1; }
+echo "Python: $(which python)"
+[ -f "$INPUT_XYZ" ] || { echo "ERROR: input $INPUT_XYZ not found"; exit 1; }
+
+SCRATCH_DIR="/gaussscratch/gomezf/chl_${LOADL_STEP_ID:-$$}_${RUN_NAME}"
+mkdir -p "$SCRATCH_DIR" && cd "$SCRATCH_DIR" || exit 1
+cp -r "$PROJECT_DIR"/src ./
+mkdir -p scripts && cp "$PROJECT_DIR"/scripts/chlorophyll_tail_scan.py scripts/
+cp "$INPUT_XYZ" ./input.xyz
+export PYTHONPATH="${PYTHONPATH}:$(pwd)"
+
+START=$SECONDS
+python scripts/chlorophyll_tail_scan.py input.xyz --out "$RUN_NAME" \
+    --n-configs "$N_CONFIGS" --hemi-radius "$HEMI_RADIUS" --pull-k "$PULL_K" \
+    --n-trials "$N_TRIALS" --ceiling "$CEILING" --faces "$FACES" \
+    --compression-steps "$COMPRESSION_STEPS" --workers "$WORKERS"
+EXIT_CODE=$?
+echo "Scan finished with exit code $EXIT_CODE in $(( SECONDS - START )) s"
+
+# Copy results home (also on failure, to keep partial logs)
+STAMP=$(date +%Y%m%d_%H%M%S)
+RESULTS_DIR="${PROJECT_DIR}/results/${RUN_NAME}_${STAMP}"
+[ $EXIT_CODE -ne 0 ] && RESULTS_DIR="${RESULTS_DIR}_FAILED"
+mkdir -p "$RESULTS_DIR"
+cp -r "$RUN_NAME"/. "$RESULTS_DIR"/
+echo "Results in $RESULTS_DIR"
+ls -la "$RESULTS_DIR"
+
+cd /tmp && rm -rf "$SCRATCH_DIR"

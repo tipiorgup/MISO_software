@@ -379,11 +379,22 @@ def best_for_target(cands, end_idx, target, w_score=2.0, mid_idx=None, mid_targe
 
 PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3,
          "end": None, "target": None, "pull_k": 10.0,
-         "mid": None, "mid_target": None}
+         "mid": None, "mid_target": None,
+         "record": False, "frames": [], "calls": 0}
+
+
+def record_frame(positions, phase, every=1):
+    """Keep a copy of the coordinates for the movie (only with --trajectory)."""
+    if not PATCH["record"]:
+        return
+    PATCH["calls"] += 1
+    if PATCH["calls"] % every == 0:
+        PATCH["frames"].append((phase, np.array(positions, dtype=np.float32)))
 
 
 def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
     """Floor at z=0 that only pushes below 0, ceiling at PATCH['ceiling']."""
+    record_frame(positions, "2 MD (gravity + floor)", every=2)
     z = positions[:, 2]
     zc = PATCH["ceiling"]
     f = np.zeros_like(positions)
@@ -435,7 +446,9 @@ def _minimize_fixed(mol, props, fixed_atoms, max_its, tail_box=None):
 def minimize_fixed_no_com(mol, props, use_mmff, fixed_atoms, n_atoms,
                           max_iterations, torsion_constraints=None):
     """Replacement for MISO minimize_with_constraint_no_com (phases 1 and 2)."""
-    return _minimize_fixed(mol, props, fixed_atoms or [], max_iterations)
+    ok = _minimize_fixed(mol, props, fixed_atoms or [], max_iterations)
+    record_frame(mol.GetConformer().GetPositions(), "1 minimise", every=8)
+    return ok
 
 
 def final_minimization_in_slab(mol_copy, props, use_mmff, config,
@@ -445,6 +458,7 @@ def final_minimization_in_slab(mol_copy, props, use_mmff, config,
     for _ in range(50):
         _minimize_fixed(mol_copy, props, fixed_atoms or [], 4,
                         tail_box=PATCH["tail_box"])
+        record_frame(mol_copy.GetConformer().GetPositions(), "3 polish", every=1)
     return mol_copy
 
 
@@ -468,6 +482,9 @@ def run_job(job):
     PATCH["mid_target"] = job.get("mid_target")
     PATCH["pull_k"] = job.get("pull_k", 10.0)
     np.random.seed(job["seed"])
+    PATCH["record"] = bool(job.get("record"))
+    PATCH["frames"] = [("0 start", np.array(job["xyz"], dtype=np.float32))]
+    PATCH["calls"] = 0
     extra = {} if job.get("gravity") is None else {"gravity": job["gravity"]}
     cfg = OptimizationConfig(
         **extra,
@@ -504,6 +521,8 @@ def run_job(job):
                          float(np.linalg.norm(xyz[job["mid"]] - job["mid_target"])),
         "seconds": time.perf_counter() - t0,
         "xyz": xyz,
+        "frames": PATCH["frames"] + [("final", xyz.astype(np.float32))]
+                  if PATCH["record"] else [],
     }
 
 
@@ -526,6 +545,69 @@ def with_mg(mol_ff, xyz, mg_pos_posed, nh_h, nh_n):
     out = m.GetMol()
     Chem.SanitizeMol(out)
     return out
+
+
+def write_trajectories(out, results, mol, data, mg_posed):
+    """Multi frame XYZ per run, chlorophyll with Mg (free base N-H dropped)."""
+    os.makedirs(os.path.join(out, "trajectories"), exist_ok=True)
+    keep = [i for i in range(mol.GetNumAtoms()) if i not in set(data["nh_h"])]
+    sym = [mol.GetAtomWithIdx(i).GetSymbol() for i in keep] + ["Mg"]
+    for r in results:
+        mg = mg_posed(r)
+        path = os.path.join(out, "trajectories", f"{r['rank']:03d}_{r['name']}.xyz")
+        with open(path, "w") as fh:
+            for k, (phase, xyz) in enumerate(r["frames"]):
+                fh.write(f"{len(sym)}\nframe {k} phase {phase}\n")
+                for sy, p in zip(sym, np.vstack([xyz[keep], mg])):
+                    fh.write(f"{sy:2s} {p[0]:10.4f} {p[1]:10.4f} {p[2]:10.4f}\n")
+
+
+def render_movie(out, r, mol, rigid, nh_h, mg_pos, fps=15):
+    """Side view (x, z) and top view (x, y) MP4 of one relaxation."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.animation import FFMpegWriter
+
+    os.makedirs(os.path.join(out, "movies"), exist_ok=True)
+    heavy = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1]
+    rig = [i for i in heavy if i in set(rigid)]
+    tl = [i for i in heavy if i not in set(rigid)]
+    bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in mol.GetBonds()
+             if b.GetBeginAtom().GetAtomicNum() > 1 and b.GetEndAtom().GetAtomicNum() > 1]
+    allxyz = np.vstack([f[1][heavy] for f in r["frames"]])
+    lo, hi = allxyz.min(0) - 2, allxyz.max(0) + 2
+    tgt = None
+    if r.get("target"):
+        tgt = np.array([float(v) for v in r["target"].split()])
+
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 5), dpi=100)
+    writer = FFMpegWriter(fps=fps)
+    path = os.path.join(out, "movies", f"{r['rank']:03d}_{r['name']}.mp4")
+    with writer.saving(fig, path, dpi=100):
+        for phase, xyz in r["frames"]:
+            for ax, (u, v), title in ((a1, (0, 2), "side view (x, z)"),
+                                      (a2, (0, 1), "top view (x, y)")):
+                ax.cla()
+                for i, j in bonds:
+                    c = "0.5" if (i in rigid and j in rigid) else "tab:orange"
+                    ax.plot(xyz[[i, j], u], xyz[[i, j], v], color=c, lw=1.5)
+                ax.scatter(xyz[rig, u], xyz[rig, v], s=12, c="0.4")
+                ax.scatter(xyz[tl, u], xyz[tl, v], s=12, c="tab:orange")
+                ax.scatter([mg_pos[u]], [mg_pos[v]], s=40, c="tab:green")
+                if tgt is not None:
+                    ax.scatter([tgt[u]], [tgt[v]], s=80, marker="x", c="tab:red")
+                if v == 2:
+                    ax.axhline(0.0, color="k", lw=1)
+                    ax.set_ylim(lo[2] - 1, max(hi[2], 6))
+                else:
+                    ax.set_ylim(lo[1], hi[1])
+                ax.set_xlim(lo[0], hi[0])
+                ax.set_aspect("equal")
+                ax.set_title(title, fontsize=9)
+            fig.suptitle(f"{r['name']}   phase {phase}", fontsize=10)
+            writer.grab_frame()
+    plt.close(fig)
 
 
 def tail_rmsd(a, b, tail_heavy):
@@ -562,6 +644,11 @@ def main():
                     help="pole sits this far below the ceiling (A)")
     ap.add_argument("--no-mid-point", dest="mid_point", action="store_false",
                     help="do not pull the tail middle to the anchor-target midpoint")
+    ap.add_argument("--trajectory", action="store_true",
+                    help="write trajectories/<name>.xyz (multi frame) of the relaxation")
+    ap.add_argument("--movie", type=int, default=0,
+                    help="render MP4 movies of the N best structures "
+                         "(needs --trajectory and ffmpeg)")
     ap.add_argument("--pull-k", type=float, default=10.0,
                     help="spring on the tail end toward its target (kcal/mol/A^2)")
     ap.add_argument("--stm-npz", default=None, help="MISO STM height grid (x, y, z)")
@@ -641,6 +728,7 @@ def main():
                     "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
                     "end": end_idx, "target": target, "pull_k": args.pull_k,
                     "mid": mid_idx, "mid_target": mid_target,
+                    "record": args.trajectory,
                     "gravity": args.gravity,
                 })
             print(f"Face {face}: {len(pts)} hemisphere targets, centre = tail anchor "
@@ -664,6 +752,7 @@ def main():
                     "compression_steps": args.compression_steps,
                     "stm_npz": args.stm_npz,
                     "seed": int(rng.integers(1 << 30)),
+                    "record": args.trajectory,
                 })
 
     if hemi_rows:
@@ -730,6 +819,12 @@ def main():
 
     write_sdf(os.path.join(args.out, "ranked_all.sdf"), results)
     write_sdf(os.path.join(args.out, "cluster_representatives.sdf"), reps)
+    if args.trajectory:
+        write_trajectories(args.out, results, mol, data, mg_posed)
+        if args.movie > 0:
+            for r in results[:args.movie]:
+                render_movie(args.out, r, mol, rigid, data["nh_h"], mg_posed(r))
+
     # One file per structure, named by rank: structures/001_up_p004.sdf
     os.makedirs(os.path.join(args.out, "structures"), exist_ok=True)
     for r in results:

@@ -361,9 +361,14 @@ def fibonacci_hemisphere(n, center_xy, z_floor, radius_xy, height):
     return np.array(pts)
 
 
-def best_for_target(cands, end_idx, target, w_score=2.0):
-    """Candidate whose tail end is closest to target, slab and clashes penalised."""
-    costs = [np.linalg.norm(xyz[end_idx] - target) + w_score * sc for sc, xyz in cands]
+def best_for_target(cands, end_idx, target, w_score=2.0, mid_idx=None, mid_target=None):
+    """Candidate whose tail end (and middle) is closest to target, slab and clashes penalised."""
+    def cost(sc, xyz):
+        c = np.linalg.norm(xyz[end_idx] - target) + w_score * sc
+        if mid_target is not None:
+            c += np.linalg.norm(xyz[mid_idx] - mid_target)
+        return c
+    costs = [cost(sc, xyz) for sc, xyz in cands]
     k = int(np.argmin(costs))
     return cands[k]
 
@@ -373,7 +378,8 @@ def best_for_target(cands, end_idx, target, w_score=2.0):
 # ============================================================================
 
 PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3,
-         "end": None, "target": None, "pull_k": 10.0}
+         "end": None, "target": None, "pull_k": 10.0,
+         "mid": None, "mid_target": None}
 
 
 def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
@@ -388,6 +394,9 @@ def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
     if PATCH["target"] is not None:  # spring on the tail end atom
         e = PATCH["end"]
         f[e] += PATCH["pull_k"] * (PATCH["target"] - positions[e])
+    if PATCH["mid_target"] is not None:  # spring on the tail middle atom
+        m = PATCH["mid"]
+        f[m] += PATCH["pull_k"] * (PATCH["mid_target"] - positions[m])
     return f
 
 
@@ -411,6 +420,11 @@ def _minimize_fixed(mol, props, fixed_atoms, max_its, tail_box=None):
         ff.AddExtraPoint(*[float(v) for v in PATCH["target"]], fixed=True)
         ff.MMFFAddDistanceConstraint(PATCH["end"], mol.GetNumAtoms(), False,
                                      0.0, 0.0, PATCH["pull_k"])
+    if PATCH["mid_target"] is not None:  # and the tail middle to the midpoint
+        ff.AddExtraPoint(*[float(v) for v in PATCH["mid_target"]], fixed=True)
+        n_extra = 2 if PATCH["target"] is not None else 1
+        ff.MMFFAddDistanceConstraint(PATCH["mid"], mol.GetNumAtoms() + n_extra - 1,
+                                     False, 0.0, 0.0, PATCH["pull_k"])
     ff.Initialize()
     ff.Minimize(maxIts=max_its)
     for i, p in ref.items():
@@ -450,6 +464,8 @@ def run_job(job):
     PATCH["tail"] = job["tail"]
     PATCH["end"] = job.get("end")
     PATCH["target"] = job.get("target")
+    PATCH["mid"] = job.get("mid")
+    PATCH["mid_target"] = job.get("mid_target")
     PATCH["pull_k"] = job.get("pull_k", 10.0)
     np.random.seed(job["seed"])
     extra = {} if job.get("gravity") is None else {"gravity": job["gravity"]}
@@ -484,6 +500,8 @@ def run_job(job):
                   " ".join(f"{v:.2f}" for v in job["target"]),
         "end_to_target": float("nan") if job.get("target") is None else
                          float(np.linalg.norm(xyz[job["end"]] - job["target"])),
+        "mid_to_target": float("nan") if job.get("mid_target") is None else
+                         float(np.linalg.norm(xyz[job["mid"]] - job["mid_target"])),
         "seconds": time.perf_counter() - t0,
         "xyz": xyz,
     }
@@ -542,6 +560,8 @@ def main():
                     help="MISO gravity (default: MISO value, 0 = off)")
     ap.add_argument("--hemi-top", type=float, default=0.5,
                     help="pole sits this far below the ceiling (A)")
+    ap.add_argument("--no-mid-point", dest="mid_point", action="store_false",
+                    help="do not pull the tail middle to the anchor-target midpoint")
     ap.add_argument("--pull-k", type=float, default=10.0,
                     help="spring on the tail end toward its target (kcal/mol/A^2)")
     ap.add_argument("--stm-npz", default=None, help="MISO STM height grid (x, y, z)")
@@ -578,6 +598,8 @@ def main():
     face_lift = {}
     hemi_rows = []
     end_idx = tail_end_atom(mol, tail, anchor)
+    path = list(Chem.GetShortestPath(mol, anchor[1], end_idx))
+    mid_idx = path[len(path) // 2]  # tail atom halfway along the chain
     for face in faces:
         # Sample tails once per face at theta = 0; the slab only sees z, so
         # the same candidates hold for every theta (rotate about z).
@@ -606,7 +628,11 @@ def main():
                                        args.hemi_radius, height)
             hemi_rows.extend((face, k, p) for k, p in enumerate(pts))
             for k, target in enumerate(pts):
-                sc, xyz = best_for_target(cands, end_idx, target)
+                mid_target = None
+                if args.mid_point:
+                    mid_target = 0.5 * (xyz0[anchor[1]] + target)
+                sc, xyz = best_for_target(cands, end_idx, target,
+                                          mid_idx=mid_idx, mid_target=mid_target)
                 jobs.append({
                     "name": f"{face}_p{k:03d}", "face": face, "theta": 0.0,
                     "tail_id": k, "mol": mol, "xyz": xyz, "rigid": rigid,
@@ -614,6 +640,7 @@ def main():
                     "out": args.out, "compression_steps": args.compression_steps,
                     "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
                     "end": end_idx, "target": target, "pull_k": args.pull_k,
+                    "mid": mid_idx, "mid_target": mid_target,
                     "gravity": args.gravity,
                 })
             print(f"Face {face}: {len(pts)} hemisphere targets, centre = tail anchor "
@@ -681,7 +708,7 @@ def main():
         return np.array([p[0] + com[0], p[1] + com[1], p[2] + face_lift[r["face"]]])
 
     fields = ["rank", "name", "face", "theta", "tail_id", "cluster", "score", "ring_plane_z",
-              "target", "end_to_target",
+              "target", "end_to_target", "mid_to_target",
               "energy", "slab_penalty", "tail_z_min", "tail_z_max",
               "tail_on_floor_frac", "ring_max_shift", "ok", "seconds"]
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as fh:

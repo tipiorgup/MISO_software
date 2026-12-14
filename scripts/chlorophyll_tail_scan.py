@@ -282,10 +282,14 @@ def clash_count(xyz, tail_heavy, other_heavy, far_pairs_mask, cutoff=2.6):
     return int(np.sum((d < cutoff) & far_pairs_mask))
 
 
-def tail_candidates(mol, pos_posed, tail, torsions, ceiling, n_trials, rng):
+def tail_candidates(mol, pos_posed, tail, torsions, ceiling, n_trials, rng,
+                    slab_w=1.0, near_input=0.0):
     """
-    Random staggered torsions (60/180/300 +- 20 deg).  Returns a list of
-    (score, xyz), score = slab penalty + 2 x clashes, sorted by score.
+    Random staggered torsions (60/180/300 +- 20 deg).  A fraction near_input
+    of the trials instead jitters the input tail torsions (+- 25 deg), so
+    input like tails (curled over the ring) are among the starts; the
+    ceiling then presses them into the slab.  Returns (score, xyz) sorted by
+    score = slab_w x slab penalty + 2 x clashes.
     """
     heavy = np.array([a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1])
     tail_set = set(tail)
@@ -297,16 +301,21 @@ def tail_candidates(mol, pos_posed, tail, torsions, ceiling, n_trials, rng):
     work = Chem.Mol(mol)
     set_positions(work, pos_posed)
     conf = work.GetConformer()
+    base = np.array([rdMolTransforms.GetDihedralDeg(conf, *t) for t in torsions])
     cands = []
     for trial in range(n_trials):
         set_positions(work, pos_posed)
-        if trial > 0:  # trial 0 = template tail
+        if trial > 0 and rng.random() < near_input:
+            vals = base + rng.normal(0.0, 25.0, size=len(torsions))
+            for t, v in zip(torsions, vals):
+                rdMolTransforms.SetDihedralDeg(conf, *t, float(v))
+        elif trial > 0:  # trial 0 = template tail
             vals = rng.choice([60.0, 180.0, 300.0], size=len(torsions)) + \
                 rng.uniform(-20, 20, size=len(torsions))
             for t, v in zip(torsions, vals):
                 rdMolTransforms.SetDihedralDeg(conf, *t, float(v))
         xyz = conf.GetPositions()
-        score = slab_penalty(xyz[tail_heavy, 2], ceiling) + \
+        score = slab_w * slab_penalty(xyz[tail_heavy, 2], ceiling) + \
             2.0 * clash_count(xyz, tail_heavy, other_heavy, far)
         cands.append((score, xyz.copy()))
     cands.sort(key=lambda c: c[0])
@@ -383,7 +392,8 @@ def best_for_target(cands, end_idx, target, w_score=2.0, mid_idx=None, mid_targe
 PATCH = {"ceiling": 4.0, "tail": [], "tail_box": 0.3,
          "end": None, "target": None, "pull_k": 10.0,
          "mid": None, "mid_target": None,
-         "record": False, "frames": [], "calls": 0, "floor_exempt": []}
+         "record": False, "frames": [], "calls": 0, "floor_exempt": [],
+         "ceil_exempt": []}
 
 
 def record_frame(positions, phase, every=1):
@@ -405,6 +415,7 @@ def slab_forces_floor_ceiling(positions, masses, slab_z, slab_force_scale):
     below[PATCH["floor_exempt"]] = False  # first tail C: its height is set by the frozen ring
     f[below, 2] += slab_force_scale * 200 * np.exp(-15 * (z[below] + 0.3))
     above = z > zc - 0.5
+    above[PATCH["ceil_exempt"]] = False  # hydrogens, with --ceiling-heavy-only
     f[above, 2] -= slab_force_scale * 100 * np.exp(10 * (z[above] - zc))
     if PATCH["target"] is not None:  # spring on the tail end atom
         e = PATCH["end"]
@@ -481,6 +492,7 @@ def run_job(job):
     PATCH["ceiling"] = job["ceiling"]
     PATCH["tail"] = job["tail"]
     PATCH["floor_exempt"] = list(job.get("floor_exempt", []))
+    PATCH["ceil_exempt"] = list(job.get("ceil_exempt", []))
     PATCH["end"] = job.get("end")
     PATCH["target"] = job.get("target")
     PATCH["mid"] = job.get("mid")
@@ -631,6 +643,10 @@ def main():
     ap.add_argument("--angle-step", type=float, default=15.0)
     ap.add_argument("--ceiling", type=float, default=4.0,
                     help="ceiling height above the floor, A (at most 4)")
+    ap.add_argument("--near-input", type=float, default=0.5,
+                    help="fraction of tail starts that jitter the input tail (0 to 1)")
+    ap.add_argument("--ceiling-heavy-only", action="store_true",
+                    help="the ceiling acts on C, O, N only; H may stick above it")
     ap.add_argument("--ring-height", choices=["plane", "touch"], default="plane",
                     help="touch: lowest ring atom on the floor; plane: ring plane at z=0")
     ap.add_argument("--n-tail", type=int, default=4, help="tail candidates per face")
@@ -695,6 +711,8 @@ def main():
     face_lift = {}
     hemi_rows = []
     end_idx = tail_end_atom(mol, tail, anchor)
+    ceil_exempt = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 1] \
+        if args.ceiling_heavy_only else []
     floor_exempt = [anchor[1]] + [n.GetIdx() for n in mol.GetAtomWithIdx(anchor[1]).GetNeighbors()
                                   if n.GetAtomicNum() == 1]
     path = list(Chem.GetShortestPath(mol, anchor[1], end_idx))
@@ -716,8 +734,11 @@ def main():
         print(f"Face {face}: ring plane at z = {lift:.2f} A, ceiling at z = {ceil_z:.2f} A")
         if args.n_configs > 0:
             # Hemisphere mode: one job per target point, theta = 0.
+            # Low slab weight: the ceiling press fixes the height later, so
+            # tails curled above the ring (like the input) stay eligible.
             cands = tail_candidates(mol, xyz0, tail, torsions, ceil_z,
-                                    args.n_trials, rng)
+                                    args.n_trials, rng, slab_w=0.1,
+                                    near_input=args.near_input)
             if args.hemi_centre == "ring":
                 # Centre on the ring COM, equator in the ring plane: small
                 # radii put the tail end on top of the ring.
@@ -749,7 +770,7 @@ def main():
                     "stm_npz": args.stm_npz, "seed": int(rng.integers(1 << 30)),
                     "end": end_idx, "target": target, "pull_k": args.pull_k,
                     "mid": mid_idx, "mid_target": mid_target, "ref_xyz": xyz0,
-                    "floor_exempt": floor_exempt,
+                    "floor_exempt": floor_exempt, "ceil_exempt": ceil_exempt,
                     "record": args.trajectory,
                     "gravity": args.gravity,
                 })
